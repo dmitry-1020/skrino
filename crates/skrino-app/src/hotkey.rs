@@ -97,84 +97,104 @@ fn parse_code(lower: &str) -> Option<Code> {
     })
 }
 
-/// Registers the two global hotkeys (region + full-screen capture) and
-/// re-registers them individually when a spec changes.
+/// Keep registrations by combination. Swapping two actions must not try to
+/// register a key while the other action still owns it.
+#[derive(Default)]
 pub struct HotkeyRegistration {
-    manager: GlobalHotKeyManager,
-    region: Option<HotKey>,
-    full: Option<HotKey>,
-    record: Option<HotKey>,
-    record_full: Option<HotKey>,
+    manager: Option<GlobalHotKeyManager>,
+    active: [Option<HotKey>; 4],
 }
 
 impl HotkeyRegistration {
-    pub fn new() -> Result<Self, String> {
-        let manager = GlobalHotKeyManager::new().map_err(|e| e.to_string())?;
-        Ok(Self {
-            manager,
-            region: None,
-            full: None,
-            record: None,
-            record_full: None,
-        })
+    pub fn action(&self, id: u32) -> Option<crate::tray::TrayCommand> {
+        use crate::tray::TrayCommand::*;
+        let i = self
+            .active
+            .iter()
+            .position(|key| key.is_some_and(|k| k.id() == id))?;
+        Some([CaptureRegion, CaptureFull, RecordRegion, RecordFull][i])
     }
 
-    /// The id of the currently registered region hotkey (to match incoming events).
-    pub fn region_id(&self) -> Option<u32> {
-        self.region.map(|h| h.id())
-    }
-
-    /// The id of the currently registered full-screen hotkey.
-    pub fn full_id(&self) -> Option<u32> {
-        self.full.map(|h| h.id())
-    }
-
-    /// The id of the currently registered region-recording hotkey.
-    pub fn record_id(&self) -> Option<u32> {
-        self.record.map(|h| h.id())
-    }
-
-    /// The id of the currently registered full-monitor recording hotkey.
-    pub fn record_full_id(&self) -> Option<u32> {
-        self.record_full.map(|h| h.id())
-    }
-
-    /// Register the region hotkey `spec`, replacing any previous region hotkey.
-    pub fn set_region(&mut self, spec: &str) -> Result<(), String> {
-        Self::set_slot(&self.manager, &mut self.region, spec)
-    }
-
-    /// Register the full-screen hotkey `spec`, replacing any previous one.
-    pub fn set_full(&mut self, spec: &str) -> Result<(), String> {
-        Self::set_slot(&self.manager, &mut self.full, spec)
-    }
-
-    /// Register the region-recording hotkey `spec`, replacing any previous one.
-    pub fn set_record(&mut self, spec: &str) -> Result<(), String> {
-        Self::set_slot(&self.manager, &mut self.record, spec)
-    }
-
-    /// Register the full-monitor recording hotkey `spec`, replacing any previous.
-    pub fn set_record_full(&mut self, spec: &str) -> Result<(), String> {
-        Self::set_slot(&self.manager, &mut self.record_full, spec)
-    }
-
-    fn set_slot(
-        manager: &GlobalHotKeyManager,
-        slot: &mut Option<HotKey>,
-        spec: &str,
-    ) -> Result<(), String> {
-        let hk = parse(spec)?;
-        if *slot == Some(hk) {
-            return Ok(());
+    /// Return the menu labels and a list of unavailable combinations.
+    pub fn apply(&mut self, specs: [&str; 4]) -> ([String; 4], Vec<String>) {
+        if self.manager.is_none() {
+            self.manager = GlobalHotKeyManager::new()
+                .map_err(|e| {
+                    log::error!("hotkey manager init failed: {e}");
+                })
+                .ok();
         }
-        if let Some(old) = slot.take() {
-            let _ = manager.unregister(old);
+        let Some(manager) = &self.manager else {
+            return (
+                specs.map(|s| format!("{s} (недоступно)")),
+                vec!["Сбой службы клавиш".into()],
+            );
+        };
+        let old = self.active;
+        let (active, labels, failed) = bind(old, specs, |k| {
+            manager.register(k).map_err(|e| e.to_string())
+        });
+        for key in old.into_iter().flatten() {
+            if !active.contains(&Some(key))
+                && let Err(e) = manager.unregister(key)
+            {
+                log::warn!("hotkey unregister failed: {e}");
+            }
         }
-        manager.register(hk).map_err(|e| e.to_string())?;
-        *slot = Some(hk);
-        Ok(())
+        self.active = active;
+        (labels, failed)
     }
+}
+
+fn bind(
+    old: [Option<HotKey>; 4],
+    specs: [&str; 4],
+    mut register: impl FnMut(HotKey) -> Result<(), String>,
+) -> ([Option<HotKey>; 4], [String; 4], Vec<String>) {
+    let mut next = [None; 4];
+    let mut failed = Vec::new();
+    let mut labels = specs.map(str::to_owned);
+    for (i, spec) in specs.into_iter().enumerate() {
+        let result = parse(spec).and_then(|mut key| {
+            let same = |k: &HotKey| k.key == key.key && k.mods == key.mods;
+            if next.iter().flatten().any(same) {
+                return Err("комбинация повторяется".into());
+            }
+            if let Some(existing) = old.iter().flatten().find(|k| same(k)) {
+                return Ok(*existing);
+            }
+            // RegisterHotKey accepts application ids up to 0xBFFF. The
+            // library's default id shifts modifiers into the high word.
+            #[cfg(windows)]
+            {
+                key.id = (1..=8)
+                    .find(|id| !old.iter().chain(&next).flatten().any(|k| k.id() == *id))
+                    .expect("at most four old and three new registrations");
+            }
+            register(key)?;
+            Ok(key)
+        });
+        match result {
+            Ok(key) => next[i] = Some(key),
+            Err(e) => {
+                log::warn!("cannot register {spec}: {e}");
+                failed.push(spec.to_owned());
+                labels[i] = format!("{spec} (недоступно)");
+            }
+        }
+    }
+    // Preserve a working shortcut on conflict unless it moved to another action.
+    for i in 0..4 {
+        if next[i].is_none()
+            && let Some(key) = old[i]
+            && !next.contains(&Some(key))
+        {
+            next[i] = Some(key);
+            let label = key.to_string().replace("Digit", "").replace("Key", "");
+            labels[i] = format!("{label} (временно)");
+        }
+    }
+    (next, labels, failed)
 }
 
 #[cfg(test)]
@@ -251,5 +271,54 @@ mod tests {
         assert!(parse("Ctrl+").is_err());
         assert!(parse("Nope").is_err());
         assert!(parse("Ctrl+A+B").is_err());
+    }
+
+    const DEFAULTS: [&str; 4] = [
+        "Ctrl+Shift+3",
+        "Ctrl+Shift+4",
+        "Ctrl+Shift+5",
+        "Ctrl+Shift+6",
+    ];
+
+    #[test]
+    fn swapping_actions_keeps_all_registrations() {
+        let (old, _, _) = bind([None; 4], DEFAULTS, |_| Ok(()));
+        let mut specs = DEFAULTS;
+        specs.swap(0, 1);
+        let (new, _, errors) = bind(old, specs, |_| panic!("already registered"));
+        assert!(errors.is_empty());
+        assert_eq!(new, [old[1], old[0], old[2], old[3]]);
+        #[cfg(windows)]
+        for key in new.into_iter().flatten() {
+            assert!(key.id() <= 0xBFFF);
+        }
+    }
+
+    #[test]
+    fn conflict_keeps_old_binding_until_retry() {
+        let (old, _, _) = bind([None; 4], DEFAULTS, |_| Ok(()));
+        let mut specs = DEFAULTS;
+        specs[0] = "Alt+S";
+        let (active, labels, failed) = bind(old, specs, |_| Err("busy".into()));
+        assert_eq!(active, old);
+        assert!(labels[0].contains("временно"));
+        assert_eq!(
+            parse(labels[0].split_whitespace().next().unwrap()).unwrap(),
+            parse(DEFAULTS[0]).unwrap()
+        );
+        assert_eq!(failed, ["Alt+S"]);
+        let (new, _, errors) = bind(active, specs, |_| Ok(()));
+        assert!(errors.is_empty());
+        assert_ne!(new[0], old[0]);
+        assert_eq!(&new[1..], &old[1..]);
+    }
+
+    #[test]
+    fn failed_key_cannot_steal_another_actions_binding() {
+        let (old, _, _) = bind([None; 4], DEFAULTS, |_| Ok(()));
+        let specs = ["Alt+S", DEFAULTS[0], DEFAULTS[2], DEFAULTS[3]];
+        let (new, _, _) = bind(old, specs, |_| Err("busy".into()));
+        assert_eq!(new[0], None);
+        assert_eq!(new[1], old[0]);
     }
 }

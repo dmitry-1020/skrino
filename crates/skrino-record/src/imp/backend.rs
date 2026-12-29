@@ -200,8 +200,9 @@ impl GraphicsCaptureApiHandler for Handler {
                 return Err(HandlerError::Encoder(msg));
             }
             pacer.record_write(hns);
-            last_frame.clear();
-            last_frame.extend_from_slice(bytes);
+            // The watchdog needs the latest encoded frame, not another copy
+            // of it. Reuse its previous allocation for the next capture.
+            std::mem::swap(last_frame, &mut self.scratch);
         }
         Ok(())
     }

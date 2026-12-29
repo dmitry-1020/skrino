@@ -165,18 +165,38 @@ fn join_remote_path(dir: &str, filename: &str) -> String {
     }
 }
 
-async fn write_file(sftp: &SftpSession, path: &str, bytes: &[u8]) -> Result<(), UploadError> {
-    let mut file = sftp
-        .create(path)
+async fn write_file(
+    sftp: &SftpSession,
+    path: &str,
+    source: &mut impl std::io::Read,
+) -> Result<(), UploadError> {
+    let mut file = sftp.create(path).await.map_err(|e| {
+        UploadError::Transfer(format!("failed to create remote file '{path}': {e}"))
+    })?;
+    stream_into(source, &mut file)
         .await
-        .map_err(|e| UploadError::Transfer(format!("failed to create remote file '{path}': {e}")))?;
-    file.write_all(bytes)
-        .await
-        .map_err(|e| UploadError::Transfer(format!("failed to write remote file '{path}': {e}")))?;
+        .map_err(|e| UploadError::Transfer(format!("failed to upload '{path}': {e}")))?;
     file.shutdown()
         .await
         .map_err(|e| UploadError::Transfer(format!("failed to finalize remote file '{path}': {e}")))?;
     Ok(())
+}
+
+/// This runtime and reader are local to the upload worker. Await each write
+/// before reading more so a slow server cannot build an unbounded queue.
+async fn stream_into(
+    source: &mut impl std::io::Read,
+    dest: &mut (impl tokio::io::AsyncWrite + Unpin),
+) -> std::io::Result<()> {
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        match source.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => dest.write_all(&buffer[..n]).await?,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 async fn close(session: Session) {
@@ -203,12 +223,16 @@ where
     })
 }
 
-pub(crate) fn upload(config: &UploadConfig, filename: &str, bytes: &[u8]) -> Result<(), UploadError> {
+pub(crate) fn upload(
+    config: &UploadConfig,
+    filename: &str,
+    source: &mut impl std::io::Read,
+) -> Result<(), UploadError> {
     run_blocking(async move {
         let session = connect(config).await?;
         ensure_remote_dir(&session.sftp, &config.remote_dir).await?;
         let path = join_remote_path(&config.remote_dir, filename);
-        let result = write_file(&session.sftp, &path, bytes).await;
+        let result = write_file(&session.sftp, &path, source).await;
         close(session).await;
         result
     })
@@ -217,13 +241,13 @@ pub(crate) fn upload(config: &UploadConfig, filename: &str, bytes: &[u8]) -> Res
 pub(crate) fn test_connection(
     config: &UploadConfig,
     probe_name: &str,
-    probe_bytes: &[u8],
+    mut probe_bytes: &[u8],
 ) -> Result<(), UploadError> {
     run_blocking(async move {
         let session = connect(config).await?;
         ensure_remote_dir(&session.sftp, &config.remote_dir).await?;
         let path = join_remote_path(&config.remote_dir, probe_name);
-        let write_result = write_file(&session.sftp, &path, probe_bytes).await;
+        let write_result = write_file(&session.sftp, &path, &mut probe_bytes).await;
         let remove_result = if write_result.is_ok() {
             session.sftp.remove_file(&path).await.map_err(|e| {
                 UploadError::Transfer(format!("failed to remove probe file '{path}': {e}"))
@@ -234,4 +258,29 @@ pub(crate) fn test_connection(
         close(session).await;
         write_result.and(remove_result)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn stream_handles_partial_buffers_and_empty_files() {
+        for size in [0, 512, 65536, 65537, 1_000_001] {
+            let bytes: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+            let mut out = Vec::new();
+            stream_into(&mut bytes.as_slice(), &mut out).await.unwrap();
+            assert_eq!(out, bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn read_failure_cannot_report_success() {
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("read failed"))
+            }
+        }
+        assert!(stream_into(&mut Broken, &mut Vec::new()).await.is_err());
+    }
 }

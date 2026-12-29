@@ -3,10 +3,38 @@
 //! UI polls each frame. On failure the PNG is auto-saved locally so the shot is
 //! never lost.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use skrino_upload::{UploadConfig, UploadError};
+
+/// A screenshot is shared with the retry button. A recording stays on disk.
+pub enum Payload {
+    Screenshot(Arc<Vec<u8>>),
+    Recording(PathBuf),
+}
+
+impl Payload {
+    fn upload(&self, config: &UploadConfig, filename: &str) -> Result<String, UploadError> {
+        match self {
+            Self::Screenshot(bytes) => skrino_upload::upload(config, filename, bytes),
+            Self::Recording(path) => skrino_upload::upload_file(config, filename, path),
+        }
+    }
+
+    fn save_fallback(&self, dir: &Path, filename: &str) -> Option<PathBuf> {
+        std::fs::create_dir_all(dir).ok()?;
+        let path = dir.join(filename);
+        match self {
+            Self::Screenshot(bytes) => std::fs::write(&path, bytes.as_slice()).ok()?,
+            Self::Recording(source) => {
+                std::fs::copy(source, &path).ok()?;
+            }
+        }
+        Some(path)
+    }
+}
 
 pub enum ShareResult {
     /// Uploaded; here is the public URL.
@@ -31,18 +59,18 @@ impl ShareHandle {
     pub fn spawn(
         config: UploadConfig,
         filename: String,
-        png_bytes: Vec<u8>,
+        payload: Payload,
         fallback_dir: PathBuf,
     ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("skrino-upload".into())
             .spawn(move || {
-                let result = match skrino_upload::upload(&config, &filename, &png_bytes) {
+                let result = match payload.upload(&config, &filename) {
                     Ok(url) => ShareResult::Success(url),
                     Err(e) => {
                         let auth = matches!(e, UploadError::Auth(_));
-                        let saved_to = save_fallback(&fallback_dir, &filename, &png_bytes);
+                        let saved_to = payload.save_fallback(&fallback_dir, &filename);
                         ShareResult::Failure {
                             error: e.to_string(),
                             auth,
@@ -83,17 +111,5 @@ impl ShareHandle {
                 })
             }
         }
-    }
-}
-
-/// Write the PNG to the local fallback directory. Returns the path on success.
-fn save_fallback(dir: &PathBuf, filename: &str, bytes: &[u8]) -> Option<PathBuf> {
-    if std::fs::create_dir_all(dir).is_err() {
-        return None;
-    }
-    let path = dir.join(filename);
-    match std::fs::write(&path, bytes) {
-        Ok(()) => Some(path),
-        Err(_) => None,
     }
 }

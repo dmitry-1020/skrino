@@ -26,114 +26,120 @@ pub fn apply_blur(img: &mut RgbaImage, rect: &ARect, sigma: f32) {
     let y0 = (rect.min.y.floor() as i64).clamp(0, ih);
     let x1 = (rect.max.x.ceil() as i64).clamp(0, iw);
     let y1 = (rect.max.y.ceil() as i64).clamp(0, ih);
-    let rw = (x1 - x0) as usize;
-    let rh = (y1 - y0) as usize;
-    if rw == 0 || rh == 0 {
+    if x1 <= x0 || y1 <= y0 {
         return;
     }
-
-    // Box radius for a 3-pass approximation of a gaussian of this sigma.
-    // sigma^2 = n * ((2r+1)^2 - 1) / 12  with n = 3  =>  solve for r.
+    let w = (x1 - x0) as usize;
+    let h = (y1 - y0) as usize;
+    let stride = iw as usize * 4;
+    let offset = y0 as usize * stride + x0 as usize * 4;
+    let pixels = &mut img.as_mut()[offset..];
     let ideal = (4.0 * sigma * sigma + 1.0).sqrt();
-    let radius = (((ideal - 1.0) / 2.0).round() as usize).max(1);
+    // Bound the sliding sum, even for malformed inputs outside the UI range.
+    let r = (((ideal - 1.0) / 2.0).round() as usize).clamp(1, 8_000_000);
+    let window = (2 * r + 1) as u32;
 
-    // Extract the region into a scratch buffer of RGBA channels as f-free u8;
-    // we run separable box passes over it with clamped edge sampling.
-    let mut buf: Vec<[u16; 4]> = Vec::with_capacity(rw * rh);
-    for y in 0..rh {
-        let iy = y0 as u32 + y as u32;
-        for x in 0..rw {
-            let ix = x0 as u32 + x as u32;
-            let p = img.get_pixel(ix, iy).0;
-            buf.push([p[0] as u16, p[1] as u16, p[2] as u16, p[3] as u16]);
-        }
-    }
-
-    let mut tmp: Vec<[u16; 4]> = vec![[0; 4]; rw * rh];
+    // Each pass writes rounded bytes. Keep only the horizontal pass in
+    // scratch space and write vertical results straight back to the image.
+    let mut tmp = vec![0u8; w * h * 4];
+    let mut columns = vec![0u32; w * 4];
     for _ in 0..3 {
-        box_blur_h(&buf, &mut tmp, rw, rh, radius);
-        box_blur_v(&tmp, &mut buf, rw, rh, radius);
+        for (src, dst) in pixels.chunks(stride).zip(tmp.chunks_exact_mut(w * 4)) {
+            horizontal(&src[..w * 4], dst, r, window);
+        }
+        vertical(&tmp, pixels, stride, &mut columns, r, window);
     }
+}
 
-    // Write back.
-    for y in 0..rh {
-        let iy = y0 as u32 + y as u32;
-        for x in 0..rw {
-            let ix = x0 as u32 + x as u32;
-            let s = buf[y * rw + x];
-            img.get_pixel_mut(ix, iy).0 = [s[0] as u8, s[1] as u8, s[2] as u8, s[3] as u8];
+fn horizontal(src: &[u8], dst: &mut [u8], r: usize, window: u32) {
+    let (src, _) = src.as_chunks::<4>();
+    let last = src.len() - 1;
+    let mut sum = [0u32; 4];
+    for (c, s) in sum.iter_mut().enumerate() {
+        *s =
+            src[0][c] as u32 * (r + 1) as u32 + src[last][c] as u32 * r.saturating_sub(last) as u32;
+    }
+    for px in &src[1..=r.min(last)] {
+        for c in 0..4 {
+            sum[c] += px[c] as u32;
+        }
+    }
+    for (x, pixel) in dst.chunks_exact_mut(4).enumerate() {
+        let add = src[(x + r + 1).min(last)];
+        let sub = src[x.saturating_sub(r)];
+        for c in 0..4 {
+            pixel[c] = ((sum[c] + window / 2) / window) as u8;
+            sum[c] += add[c] as u32;
+            sum[c] -= sub[c] as u32;
         }
     }
 }
 
-/// Horizontal box blur with a sliding window and clamped edges.
-fn box_blur_h(src: &[[u16; 4]], dst: &mut [[u16; 4]], w: usize, h: usize, r: usize) {
-    let window = (2 * r + 1) as u32;
-    for y in 0..h {
-        let row = y * w;
-        // Initialise the running sum for x = 0 (clamped left edge).
-        let mut sum = [0u32; 4];
-        for k in 0..=r {
-            accumulate(&mut sum, &src[row + k.min(w - 1)]);
-        }
-        // Left edge repeats src[row] for the r pixels before it.
-        add_scaled(&mut sum, &src[row], r as u32);
-        for x in 0..w {
-            write_avg(&mut dst[row + x], &sum, window);
-            // Slide: add the pixel entering on the right, drop the one leaving.
-            let add = src[row + (x + r + 1).min(w - 1)];
-            let sub = src[row + x.saturating_sub(r)];
-            slide(&mut sum, &add, &sub);
+/// Process complete rows together instead of traversing the image down
+/// one column at a time. Only one row of running sums stays hot.
+fn vertical(src: &[u8], dst: &mut [u8], stride: usize, sums: &mut [u32], r: usize, window: u32) {
+    let width = sums.len();
+    let last = src.len() / width - 1;
+    let row = |y: usize| &src[y * width..(y + 1) * width];
+    for (i, s) in sums.iter_mut().enumerate() {
+        *s =
+            row(0)[i] as u32 * (r + 1) as u32 + row(last)[i] as u32 * r.saturating_sub(last) as u32;
+    }
+    for y in 1..=r.min(last) {
+        for (s, &v) in sums.iter_mut().zip(row(y)) {
+            *s += v as u32;
         }
     }
-}
-
-/// Vertical box blur with a sliding window and clamped edges.
-fn box_blur_v(src: &[[u16; 4]], dst: &mut [[u16; 4]], w: usize, h: usize, r: usize) {
-    let window = (2 * r + 1) as u32;
-    for x in 0..w {
-        let mut sum = [0u32; 4];
-        for k in 0..=r {
-            accumulate(&mut sum, &src[k.min(h - 1) * w + x]);
-        }
-        add_scaled(&mut sum, &src[x], r as u32);
-        for y in 0..h {
-            write_avg(&mut dst[y * w + x], &sum, window);
-            let add = src[(y + r + 1).min(h - 1) * w + x];
-            let sub = src[y.saturating_sub(r) * w + x];
-            slide(&mut sum, &add, &sub);
+    for (y, out) in dst.chunks_mut(stride).take(last + 1).enumerate() {
+        let add = row((y + r + 1).min(last));
+        let sub = row(y.saturating_sub(r));
+        for i in 0..width {
+            out[i] = ((sums[i] + window / 2) / window) as u8;
+            sums[i] += add[i] as u32;
+            sums[i] -= sub[i] as u32;
         }
     }
 }
 
-#[inline]
-fn accumulate(sum: &mut [u32; 4], px: &[u16; 4]) {
-    for (s, &v) in sum.iter_mut().zip(px.iter()) {
-        *s += v as u32;
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Point;
+    use image::Rgba;
 
-/// `sum += px * scale` (used to seed the clamped edge repeat).
-#[inline]
-fn add_scaled(sum: &mut [u32; 4], px: &[u16; 4], scale: u32) {
-    for (s, &v) in sum.iter_mut().zip(px.iter()) {
-        *s += v as u32 * scale;
-    }
-}
-
-/// Write the box average of `sum` (window size `window`) into `dst`.
-#[inline]
-fn write_avg(dst: &mut [u16; 4], sum: &[u32; 4], window: u32) {
-    for (d, &s) in dst.iter_mut().zip(sum.iter()) {
-        *d = ((s + window / 2) / window) as u16;
-    }
-}
-
-/// Slide the running window: `sum += add - sub`.
-#[inline]
-fn slide(sum: &mut [u32; 4], add: &[u16; 4], sub: &[u16; 4]) {
-    for ((s, &a), &b) in sum.iter_mut().zip(add.iter()).zip(sub.iter()) {
-        *s += a as u32;
-        *s -= b as u32;
+    #[test]
+    fn matches_naive_clamped_blur_including_alpha_and_narrow_regions() {
+        for (w, h) in [(1, 1), (1, 9), (8, 1), (9, 7), (15, 11)] {
+            let mut img = RgbaImage::from_fn(18, 14, |x, y| {
+                Rgba([x as u8 * 13, y as u8 * 17, (x * y) as u8, (x ^ y) as u8])
+            });
+            let mut expected = img.clone();
+            let rect = ARect::from_points(
+                Point::new(2.0, 1.0),
+                Point::new((2 + w) as f32, (1 + h) as f32),
+            );
+            apply_blur(&mut img, &rect, 4.0);
+            for _ in 0..3 {
+                for (dx, dy) in [(1, 0), (0, 1)] {
+                    let before = expected.clone();
+                    for y in 1..1 + h {
+                        for x in 2..2 + w {
+                            for c in 0..4 {
+                                let total: u32 = (-4..=4)
+                                    .map(|i| {
+                                        let sx = (x + i * dx).clamp(2, 1 + w);
+                                        let sy = (y + i * dy).clamp(1, h);
+                                        before.get_pixel(sx as u32, sy as u32)[c] as u32
+                                    })
+                                    .sum();
+                                expected.get_pixel_mut(x as u32, y as u32)[c] =
+                                    ((total + 4) / 9) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(img, expected);
+        }
     }
 }

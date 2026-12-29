@@ -101,9 +101,29 @@ pub fn generate_filename(extension: &str) -> String {
 /// Upload `bytes` as `filename` into `config.remote_dir`.
 /// Creates the remote directory if missing. Returns the public URL.
 pub fn upload(config: &UploadConfig, filename: &str, bytes: &[u8]) -> Result<String, UploadError> {
+    upload_reader(config, filename, bytes)
+}
+
+/// Stream large recordings from the worker thread. Open the source before
+/// connecting so a missing file cannot create an empty remote upload.
+pub fn upload_file(
+    config: &UploadConfig,
+    filename: &str,
+    path: &std::path::Path,
+) -> Result<String, UploadError> {
+    let source = std::fs::File::open(path)
+        .map_err(|e| UploadError::Transfer(format!("Не удалось открыть запись: {e}")))?;
+    upload_reader(config, filename, source)
+}
+
+fn upload_reader(
+    config: &UploadConfig,
+    filename: &str,
+    mut source: impl std::io::Read,
+) -> Result<String, UploadError> {
     match config.protocol {
-        Protocol::Ftp | Protocol::Ftps => ftp::upload(config, filename, bytes)?,
-        Protocol::Sftp => sftp::upload(config, filename, bytes)?,
+        Protocol::Ftp | Protocol::Ftps => ftp::upload(config, filename, &mut source)?,
+        Protocol::Sftp => sftp::upload(config, filename, &mut source)?,
     }
     Ok(config.public_url(filename))
 }

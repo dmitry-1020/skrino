@@ -11,13 +11,16 @@
 
 mod app;
 mod autostart;
+mod capture_focus;
 mod capture_shield;
 mod config;
 mod daemon;
+mod diagnostics;
 mod editor;
 mod hotkey;
 mod notify;
 mod overlay;
+mod preview;
 mod record;
 mod record_frame;
 mod settings_ui;
@@ -63,14 +66,14 @@ fn main() {
         record::run_smoke();
     }
 
-    let mode = parse_mode();
+    let mode = mode_from(std::env::args().skip(1));
     let config = AppConfig::load();
 
-    // No-arg launch always opens the Start window — `--start` is just an
-    // explicit synonym for the same thing (see `parse_mode`). Closing the
-    // Start window is what settles Skrino into the tray (see
-    // `SkrinoApp::settle_into_background`); the double-click itself never
-    // silently spawns the daemon and exits.
+    // Hotkeys must already work while Start is open, including the first
+    // launch. The tray mutex arbitrates simultaneous launches.
+    if mode == LaunchMode::Start {
+        daemon::ensure_running(config.notifications);
+    }
 
     // Start-window is shown immediately; one-shot modes stay hidden until the app
     // reshapes the root window on its first frame (capture happens first).
@@ -78,6 +81,7 @@ fn main() {
     let initial_size: Vec2 = match mode {
         LaunchMode::Start => Vec2::new(420.0, 468.0),
         LaunchMode::Settings => Vec2::new(540.0, 620.0),
+        LaunchMode::CaptureFull => app::EDITOR_SIZE,
         _ => Vec2::new(420.0, 468.0),
     };
 
@@ -91,8 +95,16 @@ fn main() {
         viewport = viewport.with_icon(icon);
     }
 
+    let notifications = config.notifications;
+    let (tx, rx) = std::sync::mpsc::channel();
     let options = eframe::NativeOptions {
         viewport,
+        window_builder: Some(Box::new(move |builder| {
+            if let Some(worker) = app::Screenshot::start(mode) {
+                let _ = tx.send(worker);
+            }
+            builder
+        })),
         // We manage our own JSON config; don't let eframe persist window state.
         persist_window: false,
         ..Default::default()
@@ -101,17 +113,30 @@ fn main() {
     if let Err(e) = eframe::run_native(
         "Skrino",
         options,
-        Box::new(move |cc| Ok(Box::new(SkrinoApp::new(cc, config, mode)))),
+        Box::new(move |cc| {
+            Ok(Box::new(SkrinoApp::new(
+                cc,
+                config,
+                mode,
+                rx.try_recv().ok(),
+            )))
+        }),
     ) {
-        log::error!("failed to start: {e}");
+        diagnostics::event(format_args!("UI init failed {mode:?}: {e}"));
+        notify::notify(
+            "Не удалось открыть окно Skrino",
+            e.to_string(),
+            notifications,
+        );
+        notify::flush();
         std::process::exit(1);
     }
 }
 
 /// Map CLI flags to a UI launch mode (first recognised flag wins).
-fn parse_mode() -> LaunchMode {
-    for arg in std::env::args().skip(1) {
-        match arg.as_str() {
+fn mode_from(args: impl IntoIterator<Item = impl AsRef<str>>) -> LaunchMode {
+    for arg in args {
+        match arg.as_ref() {
             "--capture-region" => return LaunchMode::CaptureRegion,
             "--capture-full" => return LaunchMode::CaptureFull,
             "--record-region" => return LaunchMode::RecordRegion,
@@ -130,27 +155,9 @@ fn parse_mode() -> LaunchMode {
 mod arg_tests {
     use super::*;
 
-    fn mode_from<'a>(args: impl IntoIterator<Item = &'a str>) -> LaunchMode {
-        // Mirror of `parse_mode` over an explicit arg list (env-independent).
-        for arg in args {
-            match arg {
-                "--capture-region" => return LaunchMode::CaptureRegion,
-                "--capture-full" => return LaunchMode::CaptureFull,
-                "--record-region" => return LaunchMode::RecordRegion,
-                "--record-full" => return LaunchMode::RecordFull,
-                "--open-file" => return LaunchMode::OpenFile,
-                "--settings" => return LaunchMode::Settings,
-                "--overlay-smoke" => return LaunchMode::OverlaySmoke,
-                "--start" => return LaunchMode::Start,
-                _ => {}
-            }
-        }
-        LaunchMode::Start
-    }
-
     #[test]
     fn no_args_is_start() {
-        assert_eq!(mode_from([]), LaunchMode::Start);
+        assert_eq!(mode_from(std::iter::empty::<&str>()), LaunchMode::Start);
         assert_eq!(mode_from(["skrino"]), LaunchMode::Start);
     }
 

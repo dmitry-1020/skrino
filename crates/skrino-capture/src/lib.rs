@@ -195,12 +195,21 @@ pub fn select_monitor(monitors: &[MonitorInfo], at: Option<(i32, i32)>) -> Optio
 /// to the primary, then the first monitor. Used for region overlay so we never
 /// allocate a stitched virtual-screen buffer just to crop it back down.
 pub fn capture_monitor_at(at: Option<(i32, i32)>) -> Result<(MonitorInfo, RgbaImage)> {
-    let monitors = list_monitors()?;
-    let info = select_monitor(&monitors, at)
+    let monitors = Monitor::all().context("failed to enumerate monitors")?;
+    let infos = monitors
+        .iter()
+        .map(monitor_info)
+        .collect::<Result<Vec<_>>>()?;
+    let mut info = select_monitor(&infos, at)
         .cloned()
         .context("no monitors found")?;
-    let image = capture_monitor(info.id)?;
-    let mut info = info;
+    let monitor = monitors
+        .iter()
+        .find(|m| m.id().ok() == Some(info.id))
+        .context("selected monitor unavailable")?;
+    let image = monitor
+        .capture_image()
+        .with_context(|| format!("failed to capture monitor {}", info.id))?;
     if info.width != image.width() || info.height != image.height() {
         log::warn!(
             "monitor {} reported size {}x{} but captured image is {}x{}; using captured size",
@@ -235,6 +244,21 @@ pub fn capture_virtual_screen() -> Result<VirtualScreenCapture> {
             monitor_info(monitor)
                 .with_context(|| format!("failed to read info for monitor {id}"))?,
         );
+    }
+
+    // Common case: the captured buffer already is the entire desktop.
+    if monitors.len() == 1 {
+        let image = monitors[0]
+            .capture_image()
+            .context("failed to capture desktop")?;
+        let info = &mut infos[0];
+        (info.width, info.height) = image.dimensions();
+        return Ok(VirtualScreenCapture {
+            origin_x: info.x,
+            origin_y: info.y,
+            image,
+            monitors: infos,
+        });
     }
 
     let min_x = infos.iter().map(|info| info.x).min().unwrap();

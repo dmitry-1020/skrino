@@ -197,14 +197,12 @@ fn trak_media_counts(buf: &[u8], start: usize, end: usize) -> Option<(u64, u64)>
                         ) as u64);
                     }
                 }
-                b"stco" | b"co64" => {
+                b"stco" | b"co64" if c.end - c.start >= 16 => {
                     // version/flags(4), entry_count(4): the count sits at
                     // box_start+8+4 = +12.
-                    if c.end - c.start >= 16 {
-                        *chunks = Some(u32::from_be_bytes(
-                            buf[c.start + 12..c.start + 16].try_into().unwrap(),
-                        ) as u64);
-                    }
+                    *chunks = Some(u32::from_be_bytes(
+                        buf[c.start + 12..c.start + 16].try_into().unwrap(),
+                    ) as u64);
                 }
                 _ => {}
             }

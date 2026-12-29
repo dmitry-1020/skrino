@@ -76,6 +76,7 @@ impl SettingsWindow {
         }
         // Snapshot the live config into a working copy the first frame we're open.
         if self.working.is_none() {
+            *cfg = AppConfig::load();
             self.reset_working(cfg);
         }
         self.poll_test();
@@ -142,9 +143,8 @@ impl SettingsWindow {
             });
 
         if save_clicked {
-            match validate(&work) {
-                Ok(()) => {
-                    let changed = self.commit(cfg, work);
+            match validate(&work).and_then(|_| self.commit(cfg, &mut work)) {
+                Ok(changed) => {
                     result.close = true;
                     result.hotkey_changed = changed.hotkey;
                     result.autostart_changed = changed.autostart;
@@ -195,7 +195,11 @@ impl SettingsWindow {
 
     /// Write the working copy back to the live config, push staged secrets to the
     /// keychain, and persist. Returns which side-effect-worthy fields changed.
-    fn commit(&mut self, cfg: &mut AppConfig, work: AppConfig) -> CommitChanged {
+    fn commit(
+        &mut self,
+        cfg: &mut AppConfig,
+        work: &mut AppConfig,
+    ) -> Result<CommitChanged, String> {
         let changed = CommitChanged {
             hotkey: cfg.hotkey != work.hotkey
                 || cfg.hotkey_full != work.hotkey_full
@@ -203,17 +207,17 @@ impl SettingsWindow {
                 || cfg.hotkey_record_full != work.hotkey_record_full,
             autostart: cfg.autostart != work.autostart,
         };
-        *cfg = work;
         // Secrets reach the keychain ONLY here, on save.
-        if cfg.upload.use_key_file {
+        if work.upload.use_key_file {
             if self.passphrase_touched {
-                cfg.set_passphrase(&self.passphrase_input);
+                work.set_passphrase(&self.passphrase_input);
             }
         } else if self.password_touched {
-            cfg.set_password(&self.password_input);
+            work.set_password(&self.password_input);
         }
-        cfg.save();
-        changed
+        cfg.save_changes(work)
+            .map_err(|e| format!("Не удалось сохранить настройки: {e}"))?;
+        Ok(changed)
     }
 
     /// «Поделиться»: choose a local folder or the FTP/SFTP server. When the

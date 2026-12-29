@@ -71,7 +71,7 @@ pub struct EditorState {
     pub doc: Document,
     img_w: u32,
     img_h: u32,
-    texture: Option<TextureHandle>,
+    texture: Option<crate::preview::Preview>,
 
     // Active tool & style.
     tool: Tool,
@@ -162,16 +162,6 @@ impl EditorState {
         CanvasTransform::new(self.offset, self.zoom)
     }
 
-    fn ensure_texture(&mut self, ctx: &egui::Context) {
-        if self.texture.is_none() {
-            let base = self.doc.base();
-            let size = [base.width() as usize, base.height() as usize];
-            let color = egui::ColorImage::from_rgba_unmultiplied(size, base.as_raw());
-            self.texture =
-                Some(ctx.load_texture("skrino_editor_tex", color, egui::TextureOptions::LINEAR));
-        }
-    }
-
     /// Fit `content` (image-pixel space; see [`Self::content_rect`] /
     /// [`Self::display_rect`]) inside `canvas` and centre it. `content` can
     /// have a negative min and/or be larger than the base image — annotations
@@ -229,10 +219,12 @@ impl EditorState {
     pub fn ui(
         &mut self,
         ctx: &egui::Context,
+        frame: &mut eframe::Frame,
         palette: &Palette,
         sharing: bool,
     ) -> EditorSignal {
-        self.ensure_texture(ctx);
+        self.texture
+            .get_or_insert_with(|| crate::preview::Preview::new(ctx, frame, self.doc.base()));
         let mut signal = EditorSignal::None;
 
         egui::TopBottomPanel::top("skrino_toolbar")
@@ -289,6 +281,9 @@ impl EditorState {
             )
         });
 
+        if cmd_undo || cmd_redo || del {
+            self.moving = None;
+        }
         if cmd_undo {
             self.doc.undo();
             self.selected = None;

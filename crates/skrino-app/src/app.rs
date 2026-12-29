@@ -14,17 +14,17 @@
 //! where that is unavailable the root window is hidden and the desktop given a
 //! moment to settle before the capture runs (see [`AppState::HidingForCapture`]).
 
+use std::borrow::Cow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use egui::{CornerRadius, Pos2, RichText, Sense, Stroke, Vec2, ViewportCommand, WindowLevel};
 use egui_phosphor::regular as ph;
 use image::RgbaImage;
 use skrino_capture::MonitorInfo;
-use skrino_core::render::{RenderOptions, render_document};
+use skrino_core::render::{RenderOptions, render_for_export};
 use skrino_record::RegionPx;
 
 use crate::capture_shield;
@@ -40,7 +40,7 @@ use crate::toast::{ToastAction, Toasts};
 /// Start-window size (tall enough for the recording row and first-run hint).
 pub const START_SIZE: Vec2 = Vec2::new(340.0, 440.0);
 /// Editor window default size.
-const EDITOR_SIZE: Vec2 = Vec2::new(1120.0, 780.0);
+pub const EDITOR_SIZE: Vec2 = Vec2::new(1120.0, 780.0);
 /// Settings-window host size (full-window settings content, see item 5).
 const SETTINGS_SIZE: Vec2 = Vec2::new(540.0, 640.0);
 
@@ -77,6 +77,38 @@ pub enum LaunchMode {
     Settings,
     /// Region overlay that auto-cancels after 3s then exits (safe overlay test).
     OverlaySmoke,
+}
+
+/// One-shot screenshots can overlap BitBlt with OpenGL initialization.
+/// Start only from the window-builder hook: winit has set process DPI
+/// awareness by then, but no window can have appeared in the shot yet.
+pub enum Screenshot {
+    Region(MonitorInfo, RgbaImage),
+    Full(RgbaImage),
+}
+
+impl Screenshot {
+    fn capture(full: bool) -> anyhow::Result<Self> {
+        if full {
+            Ok(Self::Full(skrino_capture::capture_virtual_screen()?.image))
+        } else {
+            let (monitor, image) = skrino_capture::capture_monitor_at(cursor_pos())?;
+            Ok(Self::Region(monitor, image))
+        }
+    }
+
+    pub fn start(mode: LaunchMode) -> Option<std::thread::JoinHandle<anyhow::Result<Self>>> {
+        if !matches!(
+            mode,
+            LaunchMode::CaptureRegion | LaunchMode::CaptureFull | LaunchMode::OverlaySmoke
+        ) {
+            return None;
+        }
+        std::thread::Builder::new()
+            .name("skrino-capture".into())
+            .spawn(move || Self::capture(mode == LaunchMode::CaptureFull))
+            .ok()
+    }
 }
 
 /// A job that begins by photographing the desktop, so Skrino's own window must
@@ -150,12 +182,13 @@ pub struct SkrinoApp {
     launch: LaunchMode,
     applied_theme: Option<Theme>,
     applied_window: Option<WindowMode>,
+    capture_focus: crate::capture_focus::CaptureFocus,
     toasts: Toasts,
     state: AppState,
     settings: SettingsWindow,
     share: Option<ShareHandle>,
     /// Last server-share payload, kept so "Повторить" can re-upload.
-    pending_share: Option<(skrino_upload::UploadConfig, String, Vec<u8>)>,
+    pending_share: Option<(skrino_upload::UploadConfig, String, Arc<Vec<u8>>)>,
     /// «Поделиться» was clicked in the editor: close it as soon as the link
     /// lands in the clipboard (failure keeps it open so «Повторить» works).
     close_after_share: bool,
@@ -169,12 +202,10 @@ pub struct SkrinoApp {
     close_deadline: Option<Instant>,
     /// The Start-window hero image, decoded once and reused every frame.
     hero_texture: Option<egui::TextureHandle>,
-    /// Single-instance recording lock, held for the recording process lifetime.
+    /// Held during region selection and recording, released on cancellation.
     record_lock: Option<RecordingLock>,
-    /// Set by the hotkey stop watcher when a stop is requested cross-process.
-    record_stop: Option<Arc<AtomicBool>>,
     /// In-flight upload of a finished recording (server share destination).
-    record_share: Option<ShareHandle>,
+    record_share: Option<(ShareHandle, std::path::PathBuf)>,
     /// Result of the last attempt to exclude the root window from screen
     /// capture. `Some(false)` / `None` means captures must hide the window
     /// instead (see [`SkrinoApp::start_capture_job`]).
@@ -182,17 +213,27 @@ pub struct SkrinoApp {
 }
 
 impl SkrinoApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, config: AppConfig, launch: LaunchMode) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        config: AppConfig,
+        launch: LaunchMode,
+        capture: Option<std::thread::JoinHandle<anyhow::Result<Screenshot>>>,
+    ) -> Self {
         cc.egui_ctx.set_fonts(theme::build_fonts());
         theme::apply(&cc.egui_ctx, config.theme);
         let applied_theme = Some(config.theme);
-        let hero_texture = load_hero_texture(&cc.egui_ctx);
+        let hero_texture = if launch == LaunchMode::Start {
+            load_hero_texture(&cc.egui_ctx)
+        } else {
+            None
+        };
 
-        Self {
+        let mut app = Self {
             config,
             launch,
             applied_theme,
             applied_window: None,
+            capture_focus: Default::default(),
             toasts: Toasts::default(),
             state: AppState::Boot,
             settings: SettingsWindow::default(),
@@ -203,19 +244,24 @@ impl SkrinoApp {
             close_deadline: None,
             hero_texture,
             record_lock: None,
-            record_stop: None,
             record_share: None,
             capture_excluded: None,
+        };
+        // A failed early capture falls back to the normal first-frame path.
+        if let Some(worker) = capture
+            && let Ok(Ok(shot)) = worker.join()
+        {
+            app.state = app.show_screenshot(shot, launch == LaunchMode::OverlaySmoke);
         }
+        app
     }
 
     fn is_interactive(&self) -> bool {
         matches!(self.launch, LaunchMode::Start)
     }
 
-    /// Save config and terminate the process. Used when a one-shot job finishes.
+    /// Flush notifications and terminate the process. Used when a one-shot job finishes.
     fn quit(&self) -> ! {
-        self.config.save();
         // Don't lose a toast fired microseconds ago (copy/share auto-close).
         crate::notify::flush();
         std::process::exit(0);
@@ -223,6 +269,7 @@ impl SkrinoApp {
 
     /// Job finished: interactive launch returns to Start, one-shot launches exit.
     fn finish(&mut self) -> AppState {
+        self.record_lock = None;
         if self.is_interactive() {
             AppState::Start
         } else {
@@ -231,18 +278,16 @@ impl SkrinoApp {
     }
 
     /// First-frame dispatch based on the launch mode.
-    fn dispatch_launch(&mut self, ctx: &egui::Context) {
+    fn dispatch_launch(&mut self) {
         self.state = match self.launch {
             LaunchMode::Start => AppState::Start,
             LaunchMode::CaptureRegion => {
-                self.start_capture_job(CaptureJob::Region { smoke: false }, ctx)
+                self.start_capture_job(CaptureJob::Region { smoke: false })
             }
-            LaunchMode::OverlaySmoke => {
-                self.start_capture_job(CaptureJob::Region { smoke: true }, ctx)
-            }
-            LaunchMode::CaptureFull => self.start_capture_job(CaptureJob::Full, ctx),
-            LaunchMode::RecordRegion => self.start_capture_job(CaptureJob::RecordRegion, ctx),
-            LaunchMode::RecordFull => self.start_capture_job(CaptureJob::RecordFull, ctx),
+            LaunchMode::OverlaySmoke => self.start_capture_job(CaptureJob::Region { smoke: true }),
+            LaunchMode::CaptureFull => self.start_capture_job(CaptureJob::Full),
+            LaunchMode::RecordRegion => self.start_capture_job(CaptureJob::RecordRegion),
+            LaunchMode::RecordFull => self.start_capture_job(CaptureJob::RecordFull),
             LaunchMode::OpenFile => self.begin_open_file(),
             LaunchMode::Settings => {
                 self.settings.open = true;
@@ -260,7 +305,7 @@ impl SkrinoApp {
     ///
     /// One-shot launches (hotkey, tray) never reach the wait: their root window
     /// is created invisible and is still hidden at dispatch time.
-    fn start_capture_job(&mut self, job: CaptureJob, ctx: &egui::Context) -> AppState {
+    fn start_capture_job(&mut self, job: CaptureJob) -> AppState {
         let on_screen = self.is_interactive() && self.capture_excluded != Some(true);
         if on_screen {
             AppState::HidingForCapture {
@@ -268,52 +313,45 @@ impl SkrinoApp {
                 ready_at: Instant::now() + HIDE_SETTLE,
             }
         } else {
-            self.run_capture_job(job, ctx)
+            self.run_capture_job(job)
         }
     }
 
     /// Run the job now — the window is already out of the capture.
-    fn run_capture_job(&mut self, job: CaptureJob, ctx: &egui::Context) -> AppState {
+    fn run_capture_job(&mut self, job: CaptureJob) -> AppState {
         match job {
-            CaptureJob::Region { smoke } => self.begin_region_capture(smoke),
-            CaptureJob::Full => self.begin_full_capture(),
-            CaptureJob::RecordRegion => self.begin_record_region(ctx),
-            CaptureJob::RecordFull => self.begin_record_full(ctx),
-        }
-    }
-
-    fn begin_region_capture(&mut self, smoke: bool) -> AppState {
-        match catch_unwind(AssertUnwindSafe(|| {
-            skrino_capture::capture_monitor_at(cursor_pos())
-        })) {
-            Ok(Ok((monitor, image))) => match build_overlay(image, &monitor, OverlayPurpose::Screenshot, smoke) {
-                Some(ov) => AppState::Overlay(Box::new(ov)),
-                None => {
-                    self.toasts.error("Не удалось подготовить область выделения");
-                    self.finish()
+            CaptureJob::Region { .. } | CaptureJob::Full => {
+                match catch_unwind(|| Screenshot::capture(matches!(job, CaptureJob::Full))) {
+                    Ok(Ok(shot)) => self
+                        .show_screenshot(shot, matches!(job, CaptureJob::Region { smoke: true })),
+                    Ok(Err(e)) => self.capture_error(format!("Не удалось сделать снимок: {e:#}")),
+                    Err(_) => self.capture_error("Ошибка модуля захвата экрана"),
                 }
-            },
-            Ok(Err(e)) => {
-                self.toasts.error(format!("Не удалось сделать снимок: {e}"));
-                self.finish()
             }
-            Err(_) => {
-                self.toasts.error("Модуль захвата ещё не готов");
-                self.finish()
-            }
+            CaptureJob::RecordRegion => self.begin_record_region(),
+            CaptureJob::RecordFull => self.begin_record_full(),
         }
     }
 
-    fn begin_full_capture(&mut self) -> AppState {
-        match catch_unwind(AssertUnwindSafe(skrino_capture::capture_virtual_screen)) {
-            Ok(Ok(cap)) => self.open_editor(cap.image),
-            Ok(Err(e)) => {
-                self.toasts.error(format!("Не удалось сделать снимок: {e}"));
-                self.finish()
-            }
-            Err(_) => {
-                self.toasts.error("Модуль захвата ещё не готов");
-                self.finish()
+    fn capture_error(&mut self, message: impl Into<String>) -> AppState {
+        let message = message.into();
+        crate::diagnostics::event(format_args!("capture failed: {message}"));
+        if self.is_interactive() {
+            self.toasts.error(message);
+        } else {
+            crate::notify::notify("Ошибка снимка экрана", message, self.config.notifications);
+        }
+        self.finish()
+    }
+
+    fn show_screenshot(&mut self, shot: Screenshot, smoke: bool) -> AppState {
+        match shot {
+            Screenshot::Full(image) => self.open_editor(image),
+            Screenshot::Region(monitor, image) => {
+                match build_overlay(image, &monitor, OverlayPurpose::Screenshot, smoke) {
+                    Some(ov) => AppState::Overlay(Box::new(ov)),
+                    None => self.capture_error("Не удалось подготовить область выделения"),
+                }
             }
         }
     }
@@ -344,9 +382,9 @@ impl SkrinoApp {
     // --- recording entry points ---
 
     /// Fail fast if the engine is unavailable or a recording already runs;
-    /// otherwise acquire the single-instance lock and start the stop watcher.
+    /// otherwise acquire the single-instance lock and stop event.
     /// Returns `Err(state)` (an exit state) when recording must not proceed.
-    fn arm_recording(&mut self, ctx: &egui::Context) -> Result<(), AppState> {
+    fn arm_recording(&mut self) -> Result<(), AppState> {
         if !skrino_record::is_supported() {
             crate::notify::notify(
                 "Запись экрана не поддерживается",
@@ -364,13 +402,12 @@ impl SkrinoApp {
             return Err(self.finish());
         };
         self.record_lock = Some(lock);
-        self.record_stop = Some(record::spawn_stop_watcher(ctx.clone()));
         Ok(())
     }
 
     /// `--record-region`: region overlay, then start recording the selection.
-    fn begin_record_region(&mut self, ctx: &egui::Context) -> AppState {
-        if let Err(state) = self.arm_recording(ctx) {
+    fn begin_record_region(&mut self) -> AppState {
+        if let Err(state) = self.arm_recording() {
             return state;
         }
         match catch_unwind(AssertUnwindSafe(|| {
@@ -399,8 +436,8 @@ impl SkrinoApp {
     }
 
     /// `--record-full`: record the monitor under the cursor, no overlay.
-    fn begin_record_full(&mut self, ctx: &egui::Context) -> AppState {
-        if let Err(state) = self.arm_recording(ctx) {
+    fn begin_record_full(&mut self) -> AppState {
+        if let Err(state) = self.arm_recording() {
             return state;
         }
         let (region, scale) = record::full_monitor_region();
@@ -417,10 +454,6 @@ impl SkrinoApp {
         scale: f32,
         stop_hotkey: String,
     ) -> RecordSession {
-        let stop_flag = self
-            .record_stop
-            .clone()
-            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         RecordSession::new(
             region,
             scale,
@@ -429,7 +462,6 @@ impl SkrinoApp {
             self.config.record_audio.to_record(),
             record::temp_output_path(),
             stop_hotkey,
-            stop_flag,
         )
     }
 
@@ -439,11 +471,10 @@ impl SkrinoApp {
         AppState::Recording(Box::new(self.new_record_session(Some(region), scale, stop_hotkey)))
     }
 
-    /// Whether the hotkey watcher has requested a stop (non-consuming peek).
     fn record_stop_requested(&self) -> bool {
-        self.record_stop
+        self.record_lock
             .as_ref()
-            .is_some_and(|f| f.load(Ordering::Acquire))
+            .is_some_and(RecordingLock::stop_requested)
     }
 
     // --- recording result pipeline ---
@@ -483,7 +514,7 @@ impl SkrinoApp {
     }
 
     /// Kick off the mp4 upload. Returns `false` (already notified) when upload
-    /// isn't configured or the file can't be read — the caller then exits.
+    /// isn't configured. All file I/O for streaming runs on the worker.
     fn start_recording_upload(&mut self, path: &Path) -> bool {
         let Some(config) = self.config.upload.to_upload_config() else {
             let kept = move_into_dir(path, &AppConfig::fallback_dir());
@@ -495,35 +526,24 @@ impl SkrinoApp {
             );
             return false;
         };
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) => {
-                crate::notify::notify(
-                    "Не удалось отправить запись",
-                    format!("Не удалось прочитать файл: {e}"),
-                    self.config.notifications,
-                );
-                return false;
-            }
-        };
         let filename = match catch_unwind(|| skrino_upload::generate_filename("mp4")) {
             Ok(name) => name,
             Err(_) => "skrino.mp4".to_string(),
         };
-        self.record_share = Some(ShareHandle::spawn(
+        let handle = ShareHandle::spawn(
             config,
             filename,
-            bytes,
+            crate::share::Payload::Recording(path.to_owned()),
             AppConfig::fallback_dir(),
-        ));
-        // The temp file has been read into memory; the upload worker owns a copy.
-        let _ = std::fs::remove_file(path);
+        );
+        // Keep the original until the server or a local fallback has a copy.
+        self.record_share = Some((handle, path.to_owned()));
         true
     }
 
     /// Poll a finished-recording upload; on completion notify and exit.
     fn poll_record_share(&mut self, ctx: &egui::Context) {
-        let Some(handle) = &mut self.record_share else {
+        let Some((handle, path)) = &mut self.record_share else {
             return;
         };
         if handle.in_flight() {
@@ -532,18 +552,28 @@ impl SkrinoApp {
         if let Some(res) = handle.poll() {
             match res {
                 ShareResult::Success(url) => {
-                    let _ = arboard::Clipboard::new()
-                        .and_then(|mut cb| cb.set_text(url.clone()));
+                    let _ = std::fs::remove_file(path);
+                    let copied = arboard::Clipboard::new()
+                        .and_then(|mut cb| cb.set_text(url.clone()))
+                        .is_ok();
                     crate::notify::notify(
-                        "Ссылка скопирована в буфер",
+                        if copied {
+                            "Ссылка скопирована в буфер"
+                        } else {
+                            "Запись отправлена"
+                        },
                         url,
                         self.config.notifications,
                     );
                 }
                 ShareResult::Failure { error, saved_to, .. } => {
-                    let extra = saved_to
-                        .map(|p| format!(" Файл сохранён: {}", p.display()))
-                        .unwrap_or_default();
+                    let saved = if let Some(saved) = saved_to {
+                        let _ = std::fs::remove_file(path);
+                        saved
+                    } else {
+                        path.clone()
+                    };
+                    let extra = format!(" Файл сохранён: {}", saved.display());
                     crate::notify::notify(
                         "Не удалось отправить запись",
                         format!("{error}{extra}"),
@@ -594,25 +624,13 @@ impl SkrinoApp {
         }
     }
 
-    /// Mark first-run complete and make sure the tray daemon is running. Called
-    /// on every exit path of an interactive Start-window process, so that after
-    /// the first session Skrino lives in the tray. The daemon's single-instance
-    /// mutex makes a redundant spawn silent.
-    fn settle_into_background(&mut self) {
-        self.config.configured = true;
-        self.config.save();
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).arg("--tray").spawn();
-        }
-    }
-
     // --- editor actions ---
 
-    fn render(&mut self, ed: &EditorState) -> Option<RgbaImage> {
+    fn render<'a>(&mut self, ed: &'a EditorState) -> Option<Cow<'a, RgbaImage>> {
         let opts = RenderOptions {
             font_data: theme::INTER_REGULAR_BYTES,
         };
-        match catch_unwind(AssertUnwindSafe(|| render_document(&ed.doc, &opts))) {
+        match catch_unwind(AssertUnwindSafe(|| render_for_export(&ed.doc, &opts))) {
             Ok(img) => Some(img),
             Err(_) => {
                 self.toasts.error("Модуль отрисовки ещё не готов");
@@ -657,6 +675,7 @@ impl SkrinoApp {
                 return;
             }
         };
+        drop(img);
         if self.config.ask_where_to_save {
             self.save_bytes_via_dialog(bytes, filename);
         } else {
@@ -706,8 +725,8 @@ impl SkrinoApp {
             Ok(()) => {
                 let msg = format!("Сохранено: {}", path.display());
                 if let Some(parent) = path.parent() {
-                    self.config.save_dir = Some(parent.to_path_buf());
-                    self.config.save();
+                    self.config
+                        .update(|cfg| cfg.save_dir = Some(parent.to_path_buf()));
                     self.toasts.saved_ask_remember(msg, parent.to_path_buf());
                 } else {
                     self.toasts.success(msg);
@@ -764,6 +783,7 @@ impl SkrinoApp {
             self.toasts.error(format!("Не удалось сохранить: {e}"));
             return false;
         }
+        drop(bytes);
         // Copy the rendered image (not a link) to the clipboard.
         let _ = copy_image_to_clipboard(img);
         crate::notify::notify(
@@ -801,11 +821,14 @@ impl SkrinoApp {
                 return false;
             }
         };
-        self.pending_share = Some((config.clone(), filename.clone(), bytes.clone()));
+        drop(img);
+        let bytes = Arc::new(bytes);
+        self.toasts.clear_retry();
+        self.pending_share = Some((config.clone(), filename.clone(), Arc::clone(&bytes)));
         self.share = Some(ShareHandle::spawn(
             config,
             filename,
-            bytes,
+            crate::share::Payload::Screenshot(bytes),
             AppConfig::fallback_dir(),
         ));
         self.toasts.info("Отправка…");
@@ -822,7 +845,7 @@ impl SkrinoApp {
         self.share = Some(ShareHandle::spawn(
             config,
             filename,
-            bytes,
+            crate::share::Payload::Screenshot(bytes),
             AppConfig::fallback_dir(),
         ));
         self.toasts.info("Повторная отправка…");
@@ -836,15 +859,17 @@ impl SkrinoApp {
         if let Some(res) = handle.poll() {
             match res {
                 ShareResult::Success(url) => {
-                    match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(url.clone())) {
-                        Ok(()) => self.toasts.link(format!("Ссылка скопирована: {url}"), url.clone()),
-                        Err(_) => self.toasts.link(format!("Готово: {url}"), url.clone()),
-                    }
-                    crate::notify::notify(
-                        "Ссылка скопирована в буфер",
-                        url,
-                        self.config.notifications,
-                    );
+                    self.pending_share = None;
+                    let copied = arboard::Clipboard::new()
+                        .and_then(|mut cb| cb.set_text(url.clone()))
+                        .is_ok();
+                    let status = if copied {
+                        "Ссылка скопирована"
+                    } else {
+                        "Скриншот отправлен"
+                    };
+                    self.toasts.link(format!("{status}: {url}"), url.clone());
+                    crate::notify::notify(status, url, self.config.notifications);
                     // Link delivered: the editor's job is done, close it
                     // (unless the window was already closed by the user,
                     // then the pending_close path exits on its own).
@@ -973,6 +998,7 @@ impl SkrinoApp {
                 send(ViewportCommand::Decorations(false));
                 send(ViewportCommand::Resizable(false));
                 send(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+                send(ViewportCommand::MinInnerSize(*size));
                 send(ViewportCommand::InnerSize(*size));
                 send(ViewportCommand::OuterPosition(*pos));
                 send(ViewportCommand::Visible(true));
@@ -982,7 +1008,7 @@ impl SkrinoApp {
 
     // --- main content dispatch ---
 
-    fn draw_main(&mut self, ctx: &egui::Context, frame: &eframe::Frame, palette: &Palette) {
+    fn draw_main(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame, palette: &Palette) {
         let mut state = std::mem::replace(&mut self.state, AppState::Boot);
         let mut next: Option<AppState> = None;
 
@@ -992,7 +1018,7 @@ impl SkrinoApp {
                 let now = Instant::now();
                 if now >= *ready_at {
                     let job = *job;
-                    next = Some(self.run_capture_job(job, ctx));
+                    next = Some(self.run_capture_job(job));
                 } else {
                     ctx.request_repaint_after(*ready_at - now);
                 }
@@ -1018,22 +1044,22 @@ impl SkrinoApp {
                 self.hero_texture.as_ref(),
             ) {
                 StartSignal::Region => {
-                    next = Some(self.start_capture_job(CaptureJob::Region { smoke: false }, ctx))
+                    next = Some(self.start_capture_job(CaptureJob::Region { smoke: false }))
                 }
-                StartSignal::Full => next = Some(self.start_capture_job(CaptureJob::Full, ctx)),
+                StartSignal::Full => next = Some(self.start_capture_job(CaptureJob::Full)),
                 StartSignal::Open => next = Some(self.begin_open_file()),
                 StartSignal::RecordRegion => {
-                    next = Some(self.start_capture_job(CaptureJob::RecordRegion, ctx))
+                    next = Some(self.start_capture_job(CaptureJob::RecordRegion))
                 }
                 StartSignal::RecordFull => {
-                    next = Some(self.start_capture_job(CaptureJob::RecordFull, ctx))
+                    next = Some(self.start_capture_job(CaptureJob::RecordFull))
                 }
                 StartSignal::Settings => self.settings.open = true,
                 StartSignal::None => {}
             },
             AppState::Editor(ed) => {
                 let sharing = self.share.as_ref().is_some_and(|h| h.in_flight());
-                let signal = ed.ui(ctx, palette, sharing);
+                let signal = ed.ui(ctx, frame, palette, sharing);
                 match signal {
                     EditorSignal::Close => {
                         persist_editor_prefs(&mut self.config, ed);
@@ -1053,7 +1079,11 @@ impl SkrinoApp {
                         // The image is in the clipboard: the job is done,
                         // close the editor (per user request).
                         if self.do_copy(ed) {
-                            next = Some(self.finish());
+                            if !self.is_interactive() && sharing {
+                                self.defer_close_for_share(ctx);
+                            } else {
+                                next = Some(self.finish());
+                            }
                         }
                     }
                     EditorSignal::Save => {
@@ -1076,7 +1106,7 @@ impl SkrinoApp {
                 if self.record_stop_requested() {
                     next = Some(self.finish());
                 } else {
-                    match ov.run(ctx, palette) {
+                    match ov.run(ctx, frame, palette) {
                         OverlayOutcome::Screenshot(img) => {
                             next = Some(self.open_editor(img));
                         }
@@ -1088,8 +1118,12 @@ impl SkrinoApp {
                     }
                 }
             }
-            AppState::Recording(sess) => match sess.ui(ctx, palette, capture_shield::window_id(frame))
-            {
+            AppState::Recording(sess) => match sess.ui(
+                ctx,
+                palette,
+                capture_shield::window_id(frame),
+                self.record_stop_requested(),
+            ) {
                 RecordSignal::None => {}
                 RecordSignal::Stop => self.finalize_recording(sess, ctx),
                 RecordSignal::Cancel => {
@@ -1112,6 +1146,9 @@ impl SkrinoApp {
             },
         }
 
+        if next.is_some() {
+            ctx.request_repaint();
+        }
         self.state = next.unwrap_or(state);
     }
 
@@ -1135,21 +1172,27 @@ impl SkrinoApp {
             if let AppState::Editor(ed) = &self.state {
                 persist_editor_prefs(&mut self.config, ed);
             }
-            if self.share.as_ref().is_some_and(|h| h.in_flight()) {
+            if self.record_share.is_some() || self.share.as_ref().is_some_and(|h| h.in_flight()) {
                 self.defer_close_for_share(ctx);
                 return;
             }
-            if self.is_interactive() {
-                // First-run / Start window: settle into the tray on the way out.
-                self.settle_into_background();
-            } else {
-                self.config.save();
+            if self.is_interactive() && !self.config.configured {
+                self.config.update(|cfg| cfg.configured = true);
             }
         }
 
         if self.pending_close {
-            let still_sharing = self.share.as_ref().is_some_and(|h| h.in_flight());
+            let still_sharing =
+                self.record_share.is_some() || self.share.as_ref().is_some_and(|h| h.in_flight());
             let timed_out = self.close_deadline.is_some_and(|d| Instant::now() >= d);
+            if timed_out && let Some((_, path)) = &self.record_share {
+                crate::notify::notify(
+                    "Истекло время отправки записи",
+                    format!("Файл сохранён: {}", path.display()),
+                    self.config.notifications,
+                );
+                self.quit();
+            }
             if timed_out && still_sharing {
                 crate::notify::notify(
                     "Не удалось отправить скриншот",
@@ -1175,7 +1218,7 @@ impl eframe::App for SkrinoApp {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if matches!(self.state, AppState::Boot) {
-            self.dispatch_launch(ctx);
+            self.dispatch_launch();
         }
 
         if self.applied_theme != Some(self.config.theme) {
@@ -1186,9 +1229,29 @@ impl eframe::App for SkrinoApp {
 
         // Reshape the root window only on state transitions.
         let wanted = self.window_mode_for_state();
+        // Minimize only the idle launcher to the tray. Its GL context accounts
+        // for most of our idle memory. Never discard work or toast actions.
+        if wanted == WindowMode::Start
+            && !self.pending_close
+            && self.share.is_none()
+            && self.record_share.is_none()
+            && self.toasts.is_empty()
+            && ctx.input(|i| i.viewport().minimized == Some(true))
+            && crate::daemon::is_running()
+        {
+            self.quit();
+        }
         if self.applied_window.as_ref() != Some(&wanted) {
             self.apply_window_mode(ctx, frame, &wanted);
+            self.capture_focus = Default::default();
+            if matches!(wanted, WindowMode::Overlay { .. } | WindowMode::Editor) {
+                self.capture_focus
+                    .shown(ctx, matches!(wanted, WindowMode::Overlay { .. }));
+            }
             self.applied_window = Some(wanted);
+            ctx.request_repaint();
+        } else if !self.pending_close {
+            self.capture_focus.update(ctx, frame);
         }
 
         self.draw_main(ctx, frame, &palette);
@@ -1205,15 +1268,16 @@ impl eframe::App for SkrinoApp {
             ToastAction::RevealFile(path) => reveal_in_explorer(&path),
             ToastAction::Retry => self.retry_share(),
             ToastAction::OpenSettings => {
-                // Spawn a detached settings process (the tray daemon owns config).
+                // Spawn a detached settings process.
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = std::process::Command::new(exe).arg("--settings").spawn();
                 }
             }
             ToastAction::RememberSaveFolder(dir) => {
-                self.config.save_dir = Some(dir);
-                self.config.ask_where_to_save = false;
-                self.config.save();
+                self.config.update(|cfg| {
+                    cfg.save_dir = Some(dir);
+                    cfg.ask_where_to_save = false;
+                });
                 self.toasts
                     .info("Теперь сохраняю сюда без вопросов. Изменить можно в настройках.");
             }
@@ -1224,6 +1288,10 @@ impl eframe::App for SkrinoApp {
         }
 
         self.poll_share(ctx);
+        // Release the encoded screenshot on expiry or dismissal of its retry action.
+        if self.pending_share.is_some() && self.share.is_none() && !self.toasts.has_retry() {
+            self.pending_share = None;
+        }
         self.poll_record_share(ctx);
         self.handle_close_request(ctx);
     }
@@ -1307,8 +1375,7 @@ fn move_into_dir(from: &Path, dir: &Path) -> Option<std::path::PathBuf> {
 fn persist_editor_prefs(config: &mut crate::config::AppConfig, ed: &EditorState) {
     let prefs = ed.prefs();
     if config.editor != prefs {
-        config.editor = prefs;
-        config.save();
+        config.update(|cfg| cfg.editor = prefs);
     }
 }
 
@@ -1330,12 +1397,15 @@ fn cursor_pos() -> Option<(i32, i32)> {
     None
 }
 
-fn copy_image_to_clipboard(img: RgbaImage) -> Result<(), String> {
+fn copy_image_to_clipboard(img: Cow<'_, RgbaImage>) -> Result<(), String> {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let data = arboard::ImageData {
         width: w,
         height: h,
-        bytes: std::borrow::Cow::Owned(img.into_raw()),
+        bytes: match img {
+            Cow::Borrowed(base) => Cow::Borrowed(base.as_raw()),
+            Cow::Owned(rendered) => Cow::Owned(rendered.into_raw()),
+        },
     };
     arboard::Clipboard::new()
         .and_then(|mut cb| cb.set_image(data))
@@ -1527,18 +1597,32 @@ fn encode_image(img: &RgbaImage, format: ImageFormat, quality: u8) -> Result<Vec
             .write_to(&mut cursor, image::ImageFormat::Png)
             .map_err(|e| e.to_string())?,
         ImageFormat::Jpeg => {
-            let (w, h) = (img.width(), img.height());
-            let src = img.as_raw();
-            let mut rgb = vec![0u8; src.len() / 4 * 3];
-            for (dst, px) in rgb.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
-                dst.copy_from_slice(&px[..3]);
-            }
-            let rgb = image::RgbImage::from_raw(w, h, rgb)
-                .ok_or_else(|| "jpeg rgb conversion failed".to_string())?;
+            // The JPEG encoder reads RGB directly from RGBA pixels.
             let mut enc =
                 image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, quality.clamp(1, 100));
-            enc.encode_image(&rgb).map_err(|e| e.to_string())?;
+            enc.encode_image(img).map_err(|e| e.to_string())?;
         }
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jpeg_direct_rgba_matches_rgb_conversion() {
+        let rgba = RgbaImage::from_fn(29, 17, |x, y| {
+            image::Rgba([x as u8 * 8, y as u8 * 12, 118, x as u8])
+        });
+        let rgb = image::DynamicImage::ImageRgba8(rgba.clone()).into_rgb8();
+        let mut reference = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut reference, 90)
+            .encode_image(&rgb)
+            .unwrap();
+        assert_eq!(
+            encode_image(&rgba, ImageFormat::Jpeg, 90).unwrap(),
+            reference
+        );
+    }
 }

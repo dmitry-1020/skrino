@@ -10,6 +10,29 @@ use crate::transform::CanvasTransform;
 
 const SELECT_TOL_IMG: f32 = 6.0;
 
+/// Draw both committed and in-progress strokes without cloning their point lists.
+pub fn draw_stroke(
+    painter: &egui::Painter,
+    t: &CanvasTransform,
+    points: &[Point],
+    style: &skrino_core::Style,
+    marker: bool,
+) {
+    let pts = map_points(t, points);
+    let mut color = style.color;
+    let width = if marker {
+        color.a = 110;
+        (style.thickness * t.zoom * 1.6).max(2.0)
+    } else {
+        t.len_to_screen(style.thickness).max(1.0)
+    };
+    if pts.len() >= 2 {
+        painter.add(Shape::line(pts, PathStroke::new(width, c32(color))));
+    } else if !marker && let Some(p) = pts.first() {
+        painter.circle_filled(*p, width * 0.5, c32(color));
+    }
+}
+
 /// Draw one annotation onto the canvas. `Blur` is skipped here — the canvas
 /// draws its pixelation preview separately (below the vector layer).
 pub fn draw_annotation(
@@ -75,25 +98,8 @@ pub fn draw_annotation(
             }
             painter.galley(p, galley, c32(*color));
         }
-        Annotation::Marker { points, style } => {
-            let pts = map_points(t, points);
-            let w = (style.thickness * t.zoom * 1.6).max(2.0);
-            // Highlighter: translucent, rounded.
-            let mut mc = style.color;
-            mc.a = 110;
-            if pts.len() >= 2 {
-                painter.add(Shape::line(pts, PathStroke::new(w, c32(mc))));
-            }
-        }
-        Annotation::Pen { points, style } => {
-            let pts = map_points(t, points);
-            let w = t.len_to_screen(style.thickness).max(1.0);
-            if pts.len() >= 2 {
-                painter.add(Shape::line(pts, PathStroke::new(w, c32(style.color))));
-            } else if let Some(p) = pts.first() {
-                painter.circle_filled(*p, w * 0.5, c32(style.color));
-            }
-        }
+        Annotation::Marker { points, style } => draw_stroke(painter, t, points, style, true),
+        Annotation::Pen { points, style } => draw_stroke(painter, t, points, style, false),
         Annotation::Blur { .. } => {
             // Preview drawn by the canvas layer.
         }

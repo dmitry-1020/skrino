@@ -169,14 +169,19 @@ macro_rules! ftp_impl {
                 Ok(())
             }
 
-            fn put(stream: &mut $stream_ty, filename: &str, bytes: &[u8]) -> Result<(), UploadError> {
+            fn put(
+                stream: &mut $stream_ty,
+                filename: &str,
+                source: &mut impl std::io::Read,
+            ) -> Result<(), UploadError> {
                 stream
                     .transfer_type(suppaftp::types::FileType::Binary)
-                    .map_err(|e| UploadError::Transfer(format!("failed to set binary transfer mode: {e}")))?;
-                let mut cursor = std::io::Cursor::new(bytes);
-                stream
-                    .put_file(filename, &mut cursor)
-                    .map_err(|e| UploadError::Transfer(format!("failed to upload '{filename}': {e}")))?;
+                    .map_err(|e| {
+                        UploadError::Transfer(format!("failed to set binary transfer mode: {e}"))
+                    })?;
+                stream.put_file(filename, source).map_err(|e| {
+                    UploadError::Transfer(format!("failed to upload '{filename}': {e}"))
+                })?;
                 Ok(())
             }
 
@@ -189,11 +194,11 @@ macro_rules! ftp_impl {
             pub(crate) fn upload(
                 config: &UploadConfig,
                 filename: &str,
-                bytes: &[u8],
+                source: &mut impl std::io::Read,
             ) -> Result<(), UploadError> {
                 let mut stream = connect_and_login(config)?;
                 ensure_remote_dir(&mut stream, &config.remote_dir)?;
-                let result = put(&mut stream, filename, bytes);
+                let result = put(&mut stream, filename, source);
                 let _ = stream.quit();
                 result
             }
@@ -201,11 +206,11 @@ macro_rules! ftp_impl {
             pub(crate) fn test_connection(
                 config: &UploadConfig,
                 probe_name: &str,
-                probe_bytes: &[u8],
+                mut probe_bytes: &[u8],
             ) -> Result<(), UploadError> {
                 let mut stream = connect_and_login(config)?;
                 ensure_remote_dir(&mut stream, &config.remote_dir)?;
-                let put_result = put(&mut stream, probe_name, probe_bytes);
+                let put_result = put(&mut stream, probe_name, &mut probe_bytes);
                 let remove_result = if put_result.is_ok() {
                     remove(&mut stream, probe_name)
                 } else {
@@ -250,10 +255,14 @@ ftp_impl!(
     })
 );
 
-pub(crate) fn upload(config: &UploadConfig, filename: &str, bytes: &[u8]) -> Result<(), UploadError> {
+pub(crate) fn upload(
+    config: &UploadConfig,
+    filename: &str,
+    source: &mut impl std::io::Read,
+) -> Result<(), UploadError> {
     match config.protocol {
-        Protocol::Ftp => plain::upload(config, filename, bytes),
-        Protocol::Ftps => secure::upload(config, filename, bytes),
+        Protocol::Ftp => plain::upload(config, filename, source),
+        Protocol::Ftps => secure::upload(config, filename, source),
         Protocol::Sftp => unreachable!("ftp module only handles Ftp/Ftps"),
     }
 }

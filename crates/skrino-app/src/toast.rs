@@ -13,7 +13,6 @@ pub enum ToastKind {
 }
 
 /// What happens when the user clicks a toast button.
-#[derive(Clone)]
 pub enum ToastAction {
     None,
     /// Open this URL in the browser.
@@ -52,6 +51,10 @@ pub struct Toasts {
 }
 
 impl Toasts {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
     pub fn info(&mut self, msg: impl Into<String>) {
         self.push(msg.into(), ToastKind::Info, 3.0, Vec::new());
     }
@@ -183,6 +186,23 @@ impl Toasts {
         }
     }
 
+    pub fn has_retry(&self) -> bool {
+        self.items.iter().any(|t| {
+            t.buttons
+                .iter()
+                .any(|b| matches!(b.action, ToastAction::Retry))
+        })
+    }
+
+    /// An older retry must never send the new screenshot.
+    pub fn clear_retry(&mut self) {
+        for toast in &mut self.items {
+            toast
+                .buttons
+                .retain(|b| !matches!(b.action, ToastAction::Retry));
+        }
+    }
+
     /// Draw the toasts. Returns an action if the user clicked a toast that has
     /// one. Expired toasts are dropped.
     pub fn show(&mut self, ctx: &egui::Context, palette: &Palette) -> ToastAction {
@@ -201,8 +221,7 @@ impl Toasts {
         // Keep animating while visible.
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
 
-        let mut clicked: Option<ToastAction> = None;
-        let mut consumed: Option<usize> = None;
+        let mut clicked = None;
 
         Area::new(Id::new("skrino_toasts"))
             .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -28.0))
@@ -243,7 +262,7 @@ impl Toasts {
                                     .font(FontId::proportional(14.0)),
                             );
                             // Action buttons: each is an individually clickable label.
-                            for button in &toast.buttons {
+                            for (button_idx, button) in toast.buttons.iter().enumerate() {
                                 ui.add_space(8.0);
                                 let resp = ui
                                     .add(
@@ -258,8 +277,7 @@ impl Toasts {
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
                                 if resp.clicked() {
-                                    clicked = Some(button.action.clone());
-                                    consumed = Some(idx);
+                                    clicked = Some((idx, button_idx));
                                 }
                             }
                         });
@@ -267,11 +285,12 @@ impl Toasts {
                 }
             });
 
-        if let Some(idx) = consumed
-            && idx < self.items.len() {
-                self.items.remove(idx);
-            }
-        clicked.unwrap_or(ToastAction::None)
+        // Move the action out. ReSaveAs may own a multi-megabyte image.
+        if let Some((idx, button)) = clicked {
+            self.items.remove(idx).buttons.swap_remove(button).action
+        } else {
+            ToastAction::None
+        }
     }
 }
 
@@ -293,4 +312,22 @@ fn instant_seconds() -> f64 {
     static START: OnceLock<Instant> = OnceLock::new();
     let start = START.get_or_init(Instant::now);
     start.elapsed().as_secs_f64()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_upload_clears_stale_retry_but_preserves_settings() {
+        let mut toasts = Toasts::default();
+        toasts.error_retry_auth("invalid credentials");
+        assert!(toasts.has_retry());
+        toasts.clear_retry();
+        assert!(!toasts.has_retry());
+        assert!(matches!(
+            toasts.items[0].buttons[0].action,
+            ToastAction::OpenSettings
+        ));
+    }
 }

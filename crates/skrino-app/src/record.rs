@@ -23,12 +23,10 @@
 //!   lifetime. A second recording sees `ERROR_ALREADY_EXISTS` and bows out; the
 //!   daemon probes it with `OpenMutexW` to decide start-vs-stop for a hotkey.
 //! * `Global\skrino-record-stop` — an auto-reset named event. The daemon
-//!   `SetEvent`s it to stop the active recording; a watcher thread in the
-//!   recording process wakes, flips an atomic flag, and repaints the UI.
+//!   signals it to stop the active recording. The overlay and control bar
+//!   check it on their existing repaint schedule.
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use egui::{CornerRadius, FontId, Pos2, Sense, Vec2, ViewportCommand};
@@ -92,8 +90,6 @@ pub struct RecordSession {
     frame_windows: Option<BorderFrame>,
     /// The recorded options, built once at construction.
     opts: RecordOptions,
-    /// Cross-thread stop request from the hotkey watcher.
-    stop_flag: Arc<AtomicBool>,
     /// Precomputed control-bar window geometry (logical points).
     bar_pos: Pos2,
     /// Stop-hotkey label shown as a hint in the Active view (e.g. "Ctrl+Shift+6").
@@ -110,7 +106,7 @@ impl RecordSession {
     /// pixels (`None` = primary monitor); `scale` the monitor DPI scale;
     /// `audio` the single audio source (if any) to record; `output` the temp
     /// .mp4 path; `stop_hotkey` the label of the hotkey that also stops the
-    /// recording (shown as a hint); `stop_flag` shared with the hotkey watcher.
+    /// recording (shown as a hint).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         region: Option<RegionPx>,
@@ -120,7 +116,6 @@ impl RecordSession {
         audio: skrino_record::AudioSource,
         output: PathBuf,
         stop_hotkey: String,
-        stop_flag: Arc<AtomicBool>,
     ) -> Self {
         let scale = if scale > 0.0 { scale } else { 1.0 };
         let bar_pos = control_bar_pos(region, scale);
@@ -140,7 +135,6 @@ impl RecordSession {
             recorder: None,
             frame_windows: None,
             opts,
-            stop_flag,
             bar_pos,
             stop_hotkey,
             hover: false,
@@ -176,6 +170,7 @@ impl RecordSession {
         ctx: &egui::Context,
         palette: &Palette,
         bar_hwnd: Option<WindowId>,
+        stop_requested: bool,
     ) -> RecordSignal {
         // Hover = pointer over the bar (the whole window IS the bar). Detected via
         // egui, not Win32. The alpha is only pushed to Win32 when it flips.
@@ -183,6 +178,7 @@ impl RecordSession {
         self.update_bar_alpha(bar_hwnd, hovered);
 
         match &mut self.phase {
+            Phase::Arming { .. } if stop_requested => RecordSignal::Cancel,
             Phase::Arming { since, frames } => {
                 *frames += 1;
                 let ready = *frames >= ARM_MIN_FRAMES && since.elapsed() >= ARM_DELAY;
@@ -195,7 +191,7 @@ impl RecordSession {
             }
             Phase::Active => {
                 // Hotkey stop toggle.
-                if self.stop_flag.swap(false, Ordering::AcqRel) {
+                if stop_requested {
                     return RecordSignal::Stop;
                 }
                 // Engine died in the background.
@@ -585,7 +581,7 @@ fn work_area_px(x: i32, y: i32, w: i32, h: i32) -> Option<(i32, i32, i32, i32)> 
 /// Build the temp .mp4 path the engine writes before the file is moved/uploaded.
 pub fn temp_output_path() -> PathBuf {
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    std::env::temp_dir().join(format!("skrino-rec-{stamp}.mp4"))
+    std::env::temp_dir().join(format!("skrino-rec-{stamp}-{}.mp4", std::process::id()))
 }
 
 /// Full-monitor recording region: the monitor under the cursor as a
@@ -712,21 +708,31 @@ fn cursor_pos() -> Option<(i32, i32)> {
 // ============================ Stop-toggle IPC ============================
 
 #[cfg(windows)]
-const RECORDING_MUTEX: &str = "Global\\skrino-recording";
+const RECORDING_MUTEX: &str = if cfg!(test) {
+    "Local\\skrino-test-recording"
+} else {
+    "Global\\skrino-recording"
+};
 #[cfg(windows)]
-const STOP_EVENT: &str = "Global\\skrino-record-stop";
+const STOP_EVENT: &str = if cfg!(test) {
+    "Local\\skrino-test-record-stop"
+} else {
+    "Global\\skrino-record-stop"
+};
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Single-instance recording lock. Held for the recording process's lifetime;
+/// Single-instance recording lock. Released on cancellation or process exit;
 /// [`acquire`](RecordingLock::acquire) returns `None` if a recording is already
 /// running.
 pub struct RecordingLock {
     #[cfg(windows)]
     handle: usize,
+    #[cfg(windows)]
+    stop: usize,
 }
 
 impl RecordingLock {
@@ -736,23 +742,43 @@ impl RecordingLock {
     pub fn acquire() -> Option<RecordingLock> {
         use winapi::shared::winerror::ERROR_ALREADY_EXISTS;
         use winapi::um::errhandlingapi::GetLastError;
-        use winapi::um::synchapi::CreateMutexW;
+        use winapi::um::synchapi::{CreateEventW, CreateMutexW};
 
         let name = wide(RECORDING_MUTEX);
         unsafe {
-            let handle = CreateMutexW(std::ptr::null_mut(), 1, name.as_ptr());
+            let handle = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
             if handle.is_null() {
                 // Could not create it; treat as "no other recording" so the
                 // user isn't blocked by an infrastructure hiccup.
-                return Some(RecordingLock { handle: 0 });
+                return Some(RecordingLock { handle: 0, stop: 0 });
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 winapi::um::handleapi::CloseHandle(handle);
                 return None;
             }
+            let stop = CreateEventW(std::ptr::null_mut(), 0, 0, wide(STOP_EVENT).as_ptr());
+            if stop.is_null() {
+                log::warn!("could not create stop event; hotkey stop-toggle disabled");
+            }
             Some(RecordingLock {
                 handle: handle as usize,
+                stop: stop as usize,
             })
+        }
+    }
+
+    pub fn stop_requested(&self) -> bool {
+        #[cfg(windows)]
+        unsafe {
+            self.stop != 0
+                && winapi::um::synchapi::WaitForSingleObject(
+                    self.stop as winapi::um::winnt::HANDLE,
+                    0,
+                ) == winapi::um::winbase::WAIT_OBJECT_0
+        }
+        #[cfg(not(windows))]
+        {
+            false
         }
     }
 
@@ -765,52 +791,17 @@ impl RecordingLock {
 #[cfg(windows)]
 impl Drop for RecordingLock {
     fn drop(&mut self) {
+        if self.stop != 0 {
+            unsafe {
+                winapi::um::handleapi::CloseHandle(self.stop as winapi::um::winnt::HANDLE);
+            }
+        }
         if self.handle != 0 {
             unsafe {
                 winapi::um::handleapi::CloseHandle(self.handle as winapi::um::winnt::HANDLE);
             }
         }
     }
-}
-
-/// Spawn the watcher thread that blocks on the stop event and, when signalled,
-/// flips the returned flag and repaints the UI. The flag is polled by the
-/// control bar each frame.
-#[cfg(windows)]
-pub fn spawn_stop_watcher(ctx: egui::Context) -> Arc<AtomicBool> {
-    use winapi::um::synchapi::{CreateEventW, WaitForSingleObject};
-    use winapi::um::winbase::{INFINITE, WAIT_OBJECT_0};
-
-    let flag = Arc::new(AtomicBool::new(false));
-    let name = wide(STOP_EVENT);
-    // Auto-reset, initially non-signaled.
-    let handle = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, name.as_ptr()) };
-    if handle.is_null() {
-        log::warn!("could not create stop event; hotkey stop-toggle disabled");
-        return flag;
-    }
-    let handle_usize = handle as usize;
-    let watcher_flag = flag.clone();
-    std::thread::Builder::new()
-        .name("skrino-record-stop-watch".into())
-        .spawn(move || {
-            let handle = handle_usize as winapi::um::winnt::HANDLE;
-            loop {
-                let r = unsafe { WaitForSingleObject(handle, INFINITE) };
-                if r != WAIT_OBJECT_0 {
-                    break;
-                }
-                watcher_flag.store(true, Ordering::Release);
-                ctx.request_repaint();
-            }
-        })
-        .ok();
-    flag
-}
-
-#[cfg(not(windows))]
-pub fn spawn_stop_watcher(_ctx: egui::Context) -> Arc<AtomicBool> {
-    Arc::new(AtomicBool::new(false))
 }
 
 /// Daemon side: is a recording currently active? (Probe the recording mutex.)
@@ -861,6 +852,22 @@ pub fn signal_stop() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn cancelled_selection_releases_stop_event_and_mutex() {
+        let Some(lock) = RecordingLock::acquire() else {
+            return;
+        };
+        assert!(!lock.stop_requested());
+        assert!(RecordingLock::acquire().is_none());
+        signal_stop();
+        assert!(lock.stop_requested());
+        assert!(!lock.stop_requested());
+        drop(lock);
+        let fresh = RecordingLock::acquire().expect("lock still held after cancel");
+        assert!(!fresh.stop_requested());
+    }
 
     #[test]
     fn format_elapsed_is_mm_ss() {

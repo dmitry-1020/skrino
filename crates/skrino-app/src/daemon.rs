@@ -2,7 +2,7 @@
 //! system-tray icon and the global hotkey. It runs a **winit** event loop with
 //! NO window and NO eframe/egui/GPU, so idle memory stays tiny.
 //!
-//! Zero idle polling: `ControlFlow::Wait` parks the loop until something happens.
+//! While all shortcuts are registered, `ControlFlow::Wait` parks the loop until something happens.
 //! `tray-icon` and `global-hotkey` deliver their events through global handlers
 //! that forward to an [`EventLoopProxy`], waking the loop only on real events.
 //!
@@ -46,11 +46,10 @@ enum UserEvent {
 
 struct Daemon {
     tray: Option<Tray>,
-    hotkeys: Option<HotkeyRegistration>,
-    region_id: Option<u32>,
-    full_id: Option<u32>,
-    record_id: Option<u32>,
-    record_full_id: Option<u32>,
+    hotkeys: HotkeyRegistration,
+    unavailable: Vec<String>,
+    retry_at: Option<Instant>,
+    notifications: bool,
     initialized: bool,
     /// When the last left-click-triggered Start-window spawn happened (debounce).
     last_tray_open: Option<Instant>,
@@ -58,10 +57,29 @@ struct Daemon {
 
 impl Daemon {
     fn spawn_ui(&self, flag: &str) {
-        if let Ok(exe) = std::env::current_exe() {
-            match std::process::Command::new(exe).arg(flag).spawn() {
-                Ok(_child) => {} // detached; we never wait on it
-                Err(e) => log::error!("failed to spawn UI ({flag}): {e}"),
+        let result = std::env::current_exe()
+            .and_then(|exe| std::process::Command::new(exe).arg(flag).spawn());
+        match result {
+            Ok(child) => {
+                // Pass foreground permission from the hotkey recipient to the
+                // new process before it creates and shows its capture window.
+                #[cfg(windows)]
+                let granted =
+                    unsafe { winapi::um::winuser::AllowSetForegroundWindow(child.id()) != 0 };
+                #[cfg(not(windows))]
+                let granted = true;
+                crate::diagnostics::event(format_args!(
+                    "spawn {flag} pid={} foreground={granted}",
+                    child.id()
+                ));
+            }
+            Err(e) => {
+                crate::diagnostics::event(format_args!("spawn failed {flag}: {e}"));
+                crate::notify::notify(
+                    "Не удалось запустить Skrino",
+                    e.to_string(),
+                    self.notifications,
+                );
             }
         }
     }
@@ -76,80 +94,42 @@ impl Daemon {
         }
     }
 
-    fn init(&mut self) {
+    fn reload(&mut self, event_loop: &ActiveEventLoop) {
         let config = AppConfig::load();
-        match Tray::new(
+        self.notifications = config.notifications;
+        let ([region, full, record, record_full], failed) = self.hotkeys.apply([
             &config.hotkey,
             &config.hotkey_full,
             &config.hotkey_record,
             &config.hotkey_record_full,
-        ) {
-            Ok(t) => self.tray = Some(t),
-            Err(e) => log::error!("tray init failed: {e}"),
-        }
-        let mut hk = match HotkeyRegistration::new() {
-            Ok(h) => Some(h),
-            Err(e) => {
-                log::error!("hotkey manager init failed: {e}");
-                None
-            }
-        };
-        if let Some(h) = &mut hk {
-            if let Err(e) = h.set_region(&config.hotkey) {
-                log::warn!("region hotkey register failed: {e}");
-            }
-            if let Err(e) = h.set_full(&config.hotkey_full) {
-                log::warn!("full hotkey register failed: {e}");
-            }
-            if let Err(e) = h.set_record(&config.hotkey_record) {
-                log::warn!("record hotkey register failed: {e}");
-            }
-            if let Err(e) = h.set_record_full(&config.hotkey_record_full) {
-                log::warn!("record-full hotkey register failed: {e}");
-            }
-        }
-        self.region_id = hk.as_ref().and_then(|h| h.region_id());
-        self.full_id = hk.as_ref().and_then(|h| h.full_id());
-        self.record_id = hk.as_ref().and_then(|h| h.record_id());
-        self.record_full_id = hk.as_ref().and_then(|h| h.record_full_id());
-        self.hotkeys = hk;
-    }
-
-    /// Re-read the config and re-register every hotkey (after a settings change).
-    fn reload(&mut self) {
-        let config = AppConfig::load();
-        if let Some(h) = &mut self.hotkeys {
-            match h.set_region(&config.hotkey) {
-                Ok(()) => self.region_id = h.region_id(),
-                Err(e) => log::warn!("region hotkey re-register failed: {e}"),
-            }
-            match h.set_full(&config.hotkey_full) {
-                Ok(()) => self.full_id = h.full_id(),
-                Err(e) => log::warn!("full hotkey re-register failed: {e}"),
-            }
-            match h.set_record(&config.hotkey_record) {
-                Ok(()) => self.record_id = h.record_id(),
-                Err(e) => log::warn!("record hotkey re-register failed: {e}"),
-            }
-            match h.set_record_full(&config.hotkey_record_full) {
-                Ok(()) => self.record_full_id = h.record_full_id(),
-                Err(e) => log::warn!("record-full hotkey re-register failed: {e}"),
-            }
-        }
+        ]);
         if let Some(t) = &self.tray {
-            t.set_hotkeys(
-                &config.hotkey,
-                &config.hotkey_full,
-                &config.hotkey_record,
-                &config.hotkey_record_full,
-            );
+            t.set_hotkeys(&region, &full, &record, &record_full);
+        } else {
+            match Tray::new(&region, &full, &record, &record_full) {
+                Ok(t) => self.tray = Some(t),
+                Err(e) => log::error!("tray init failed: {e}"),
+            }
         }
-        log::info!(
-            "daemon reloaded config (region: {}, full: {}, record: {}, record-full: {})",
-            config.hotkey,
-            config.hotkey_full,
-            config.hotkey_record,
-            config.hotkey_record_full
+        if !self.initialized || failed != self.unavailable {
+            crate::diagnostics::event(format_args!("hotkeys unavailable={}", failed.len()));
+            if !failed.is_empty() {
+                crate::notify::notify(
+                    "Горячие клавиши недоступны",
+                    format!(
+                        "{}. Проверьте сочетания в меню трея или измените их в настройках.",
+                        failed.join(", ")
+                    ),
+                    self.notifications,
+                );
+            }
+        }
+        self.unavailable = failed;
+        self.retry_at =
+            (!self.unavailable.is_empty()).then(|| Instant::now() + Duration::from_secs(30));
+        event_loop.set_control_flow(
+            self.retry_at
+                .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
         );
     }
 
@@ -180,9 +160,10 @@ impl Daemon {
 impl ApplicationHandler<UserEvent> for Daemon {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::Init) && !self.initialized {
-            event_loop.set_control_flow(ControlFlow::Wait);
-            self.init();
+            self.reload(event_loop);
             self.initialized = true;
+        } else if self.retry_at.is_some_and(|at| Instant::now() >= at) {
+            self.reload(event_loop);
         }
     }
 
@@ -191,38 +172,61 @@ impl ApplicationHandler<UserEvent> for Daemon {
     fn window_event(&mut self, _e: &ActiveEventLoop, _id: WindowId, _ev: WindowEvent) {}
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
-        match event {
-            UserEvent::Menu(id) => {
-                let cmd = self.tray.as_ref().and_then(|t| t.command_for(&id));
-                match cmd {
-                    Some(TrayCommand::CaptureRegion) => self.spawn_ui("--capture-region"),
-                    Some(TrayCommand::CaptureFull) => self.spawn_ui("--capture-full"),
-                    Some(TrayCommand::RecordRegion) => self.toggle_recording("--record-region"),
-                    Some(TrayCommand::RecordFull) => self.toggle_recording("--record-full"),
-                    Some(TrayCommand::OpenFile) => self.spawn_ui("--open-file"),
-                    Some(TrayCommand::StartWindow) => self.spawn_ui("--start"),
-                    Some(TrayCommand::Settings) => self.spawn_ui("--settings"),
-                    Some(TrayCommand::Quit) => {
-                        remove_pidfile();
-                        event_loop.exit();
-                    }
-                    None => {}
-                }
-            }
+        let cmd = match event {
+            UserEvent::Menu(id) => self.tray.as_ref().and_then(|t| t.command_for(&id)),
             UserEvent::Hotkey(id) => {
-                if Some(id) == self.region_id {
-                    self.spawn_ui("--capture-region");
-                } else if Some(id) == self.full_id {
-                    self.spawn_ui("--capture-full");
-                } else if Some(id) == self.record_id {
-                    self.toggle_recording("--record-region");
-                } else if Some(id) == self.record_full_id {
-                    self.toggle_recording("--record-full");
-                }
+                let cmd = self.hotkeys.action(id);
+                crate::diagnostics::event(format_args!("hotkey {cmd:?}"));
+                cmd
             }
-            UserEvent::Tray(ev) => self.handle_tray_event(ev),
-            UserEvent::ReloadConfig => self.reload(),
+            UserEvent::Tray(ev) => return self.handle_tray_event(ev),
+            UserEvent::ReloadConfig => return self.reload(event_loop),
+        };
+        match cmd {
+            Some(TrayCommand::CaptureRegion) => self.spawn_ui("--capture-region"),
+            Some(TrayCommand::CaptureFull) => self.spawn_ui("--capture-full"),
+            Some(TrayCommand::RecordRegion) => self.toggle_recording("--record-region"),
+            Some(TrayCommand::RecordFull) => self.toggle_recording("--record-full"),
+            Some(TrayCommand::OpenFile) => self.spawn_ui("--open-file"),
+            Some(TrayCommand::StartWindow) => self.spawn_ui("--start"),
+            Some(TrayCommand::Settings) => self.spawn_ui("--settings"),
+            Some(TrayCommand::Quit) => event_loop.exit(),
+            None => {}
         }
+    }
+}
+
+/// Only discard a minimized launcher if a tray process can reopen it.
+pub fn is_running() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        let handle = winapi::um::synchapi::OpenMutexW(
+            winapi::um::winnt::SYNCHRONIZE,
+            0,
+            wide(MUTEX_NAME).as_ptr(),
+        );
+        if !handle.is_null() {
+            winapi::um::handleapi::CloseHandle(handle);
+            return true;
+        }
+    }
+    false
+}
+
+/// Start the background owner before the user switches away from Start.
+pub fn ensure_running(notifications: bool) {
+    if is_running() {
+        return;
+    }
+    if let Err(e) = std::env::current_exe()
+        .and_then(|exe| std::process::Command::new(exe).arg("--tray").spawn())
+    {
+        crate::diagnostics::event(format_args!("tray startup failed: {e}"));
+        crate::notify::notify(
+            "Не удалось запустить горячие клавиши",
+            e.to_string(),
+            notifications,
+        );
     }
 }
 
@@ -232,7 +236,6 @@ pub fn run() {
         log::info!("another skrino tray daemon is already running; exiting");
         return;
     }
-    write_pidfile();
 
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(el) => el,
@@ -242,6 +245,7 @@ pub fn run() {
         }
     };
     event_loop.set_control_flow(ControlFlow::Wait);
+    write_pidfile();
     let proxy = event_loop.create_proxy();
 
     // Route tray-menu and global-hotkey events into the loop (wakes on demand).
@@ -266,11 +270,10 @@ pub fn run() {
 
     let mut app = Daemon {
         tray: None,
-        hotkeys: None,
-        region_id: None,
-        full_id: None,
-        record_id: None,
-        record_full_id: None,
+        hotkeys: HotkeyRegistration::default(),
+        unavailable: Vec::new(),
+        retry_at: None,
+        notifications: true,
         initialized: false,
         last_tray_open: None,
     };

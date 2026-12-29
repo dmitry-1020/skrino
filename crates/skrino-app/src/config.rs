@@ -418,25 +418,58 @@ impl AppConfig {
         }
     }
 
-    /// Persist to disk. Errors are logged, never fatal.
-    pub fn save(&self) {
-        let Some(path) = Self::config_path() else {
-            log::warn!("no config dir; not saving");
-            return;
-        };
-        if let Some(parent) = path.parent()
-            && let Err(e) = std::fs::create_dir_all(parent) {
-                log::warn!("cannot create config dir: {e}");
-                return;
-            }
-        match serde_json::to_string_pretty(self) {
-            Ok(text) => {
-                if let Err(e) = std::fs::write(&path, text) {
-                    log::warn!("cannot write config: {e}");
-                }
-            }
-            Err(e) => log::warn!("cannot serialise config: {e}"),
+    /// One-shot processes can outlive a settings window. Only persist fields
+    /// that this process changed, and never write a stale snapshot on exit.
+    pub fn update(&mut self, edit: impl FnOnce(&mut Self)) {
+        let mut next = self.clone();
+        edit(&mut next);
+        if let Err(e) = self.save_changes(&next) {
+            log::warn!("cannot save preferences: {e}");
         }
+    }
+
+    pub fn save_changes(&mut self, next: &Self) -> std::io::Result<()> {
+        let path =
+            Self::config_path().ok_or_else(|| std::io::Error::other("нет папки настроек"))?;
+        self.save_changes_to(next, &path)
+    }
+
+    fn save_changes_to(&mut self, next: &Self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::fs;
+        use std::io::ErrorKind;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // Lock a stable sibling: the JSON file itself is replaced atomically.
+        let lock = fs::File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))?;
+        lock.lock()?;
+        let current = match fs::read(path) {
+            Ok(data) => serde_json::from_slice::<Self>(&data)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => self.clone(),
+            Err(e) => return Err(e),
+        };
+        let mut merged = serde_json::to_value(current)?;
+        let before = serde_json::to_value(&*self)?;
+        let after = serde_json::to_value(next)?;
+        for (field, value) in merged
+            .as_object_mut()
+            .expect("AppConfig serializes to an object")
+        {
+            if before[field] != after[field] {
+                *value = after[field].clone();
+            }
+        }
+        let mut cfg: Self = serde_json::from_value(merged)?;
+        cfg.editor = cfg.editor.sanitized();
+        let temp = path.with_extension("tmp");
+        fs::write(&temp, serde_json::to_vec_pretty(&cfg)?)?;
+        fs::rename(&temp, path)?;
+        *self = cfg;
+        Ok(())
     }
 
     // --- secret helpers (thin wrappers keyed by this config's semantics) ---
@@ -793,5 +826,25 @@ mod tests {
         let text = serde_json::to_string(&prefs).unwrap();
         let back: EditorPrefs = serde_json::from_str(&text).unwrap();
         assert_eq!(prefs, back);
+    }
+
+    #[test]
+    fn old_editor_cannot_revert_new_hotkeys() {
+        let dir = std::env::temp_dir().join(format!("skrino-config-test-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let mut editor = AppConfig::default();
+        let mut settings = editor.clone();
+        let mut next = settings.clone();
+        next.hotkey = "Alt+S".into();
+        settings.save_changes_to(&next, &path).unwrap();
+        let mut prefs = editor.clone();
+        prefs.editor.thickness = 2.0;
+        editor.save_changes_to(&prefs, &path).unwrap();
+        let saved: AppConfig = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.hotkey, "Alt+S");
+        assert_eq!(saved.editor, prefs.editor);
+        std::fs::remove_file(path.with_extension("lock")).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

@@ -1,16 +1,10 @@
 //! Export renderer: rasterizes the document (base image + blur regions +
 //! vector annotations + crop) into the final RGBA image.
 //!
-//! Pipeline:
-//!   1. compute the drawing canvas (base rect unioned with annotation bounds),
-//!   2. allocate the pixmap at canvas size and fill it opaque WHITE,
-//!   3. blur regions applied in-place on a working copy of the base *only if*
-//!      any Blur annotations exist (otherwise the base is blitted as-is),
-//!   4. blit the (blurred) base into the canvas at the canvas offset,
-//!   5. vector annotations drawn (antialiased) in insertion order, all
-//!      translated by the same canvas offset,
-//!   6. crop applied last while unpremultiplying, so we never hold a full
-//!      straight-alpha copy plus a cropped copy at the same time.
+//! Plain opaque screenshots can be borrowed directly. For annotated shots
+//! the working image doubles as the pixmap when the canvas hasn't expanded.
+//! Blur is applied before conversion to premultiplied alpha, and vectors
+//! are drawn before the final crop to preserve clipping at the edges.
 //!
 //! `tiny-skia` works in premultiplied RGBA; `image::RgbaImage` is straight
 //! alpha. Conversions in both directions are done explicitly so translucent
@@ -177,16 +171,53 @@ fn inflate(r: crate::Rect, m: f32) -> crate::Rect {
     }
 }
 
-/// Render the full document to the final image (what gets copied/saved/uploaded).
+/// Render into owned pixels for callers that need a mutable image.
 pub fn render_document(doc: &Document, opts: &RenderOptions) -> RgbaImage {
+    render_for_export(doc, opts).into_owned()
+}
+
+/// Borrow an unchanged opaque screenshot for encoders or the clipboard.
+/// With no annotations, a crop needs only the requested rows and columns.
+pub fn render_for_export<'a>(doc: &'a Document, opts: &RenderOptions) -> Cow<'a, RgbaImage> {
     let base = doc.base();
-    let (w, h) = (base.width(), base.height());
-
-    // Degenerate base — nothing sensible to draw.
+    let (w, h) = base.dimensions();
     if w == 0 || h == 0 {
-        return RgbaImage::new(w.max(1), h.max(1));
+        return Cow::Owned(RgbaImage::new(w.max(1), h.max(1)));
     }
+    if doc.annotations().is_empty() {
+        let (x, y, cw, ch) = crop_window(doc.crop(), 0.0, 0.0, w, h).unwrap_or((0, 0, w, h));
+        if (cw, ch) != (w, h) {
+            let mut image = image::imageops::crop_imm(base, x, y, cw, ch).to_image();
+            // Preserve the original renderer's rounding for translucent PNGs.
+            if !is_opaque(&image) {
+                premultiply_in_place(&mut image);
+                unpremultiply_in_place(&mut image);
+            }
+            return Cow::Owned(image);
+        }
+        if is_opaque(base) && base.as_raw().len() == w as usize * h as usize * 4 {
+            return Cow::Borrowed(base);
+        }
+    }
+    Cow::Owned(render_layers(doc, opts))
+}
 
+fn is_opaque(data: &[u8]) -> bool {
+    data.chunks_exact(4).fold(255, |alpha, px| alpha & px[3]) == 255
+}
+
+fn premultiply_in_place(data: &mut [u8]) {
+    for px in data.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        for c in &mut px[..3] {
+            *c = ((*c as u32 * a + 127) / 255) as u8;
+        }
+    }
+}
+
+fn render_layers(doc: &Document, opts: &RenderOptions) -> RgbaImage {
+    let base = doc.base();
+    let (w, h) = base.dimensions();
     // Canvas = base rect unioned with annotation bounds, integer-aligned.
     let canvas = canvas_rect(doc);
     let off_x = -canvas.min.x; // integral (canvas is floor/ceil rounded)
@@ -194,46 +225,46 @@ pub fn render_document(doc: &Document, opts: &RenderOptions) -> RgbaImage {
     let cw = (canvas.max.x - canvas.min.x).max(1.0) as u32;
     let ch = (canvas.max.y - canvas.min.y).max(1.0) as u32;
 
-    // 1) Blur privacy regions on a working copy. Skip the clone when there is
-    //    nothing to blur — the screenshot is otherwise borrowed as-is.
-    let work: Cow<'_, RgbaImage> = if doc
-        .annotations()
-        .iter()
-        .any(|a| matches!(a, Annotation::Blur { .. }))
-    {
-        let mut copy = base.clone();
-        for a in doc.annotations() {
-            if let Annotation::Blur { rect, sigma } = a {
-                blur::apply_blur(&mut copy, rect, *sigma);
-            }
+    let mut work = Cow::Borrowed(base);
+    for a in doc.annotations() {
+        if let Annotation::Blur { rect, sigma } = a {
+            blur::apply_blur(work.to_mut(), rect, *sigma);
         }
-        Cow::Owned(copy)
+    }
+
+    let mut pixmap = if (cw, ch) == (w, h) {
+        // No white margins needed. Reuse the blur buffer or copy the original
+        // once. RgbaImage allows extra trailing bytes, Pixmap does not.
+        let mut pixels = work.into_owned().into_raw();
+        pixels.truncate(w as usize * h as usize * 4);
+        if !is_opaque(&pixels) {
+            premultiply_in_place(&mut pixels);
+        }
+        Pixmap::from_vec(pixels, tiny_skia::IntSize::from_wh(w, h).unwrap()).unwrap()
     } else {
-        Cow::Borrowed(base)
+        let mut expanded = Pixmap::new(cw, ch).expect("non-zero pixmap dimensions");
+        expanded.data_mut().fill(255);
+        blit_base_premultiplied(&work, &mut expanded, off_x as i64, off_y as i64);
+        expanded
     };
-
-    // 2) Allocate the canvas pixmap and fill it opaque WHITE. Premultiplied
-    //    white is (255,255,255,255), so filling every byte with 255 works.
-    let mut pixmap = Pixmap::new(cw, ch).expect("non-zero pixmap dimensions");
-    pixmap.data_mut().fill(255);
-
-    // 3) Blit the (blurred) base into the canvas at the canvas offset. This
-    //    REPLACES the white in the base region with the premultiplied base, so
-    //    when nothing extends the canvas the output is byte-identical to the
-    //    old "upload base into a w×h pixmap" behavior.
-    blit_base_premultiplied(&work, &mut pixmap, off_x as i64, off_y as i64);
 
     // Everything drawn from here on is translated by the canvas offset.
     let tf = Transform::from_translate(off_x, off_y);
 
     // The font is optional at the mechanical level: if it fails to parse we still
     // draw shapes, we just skip glyphs (and log).
-    let font = FontRef::try_from_slice(opts.font_data).ok();
-    if font.is_none() {
+    let needs_font = doc
+        .annotations()
+        .iter()
+        .any(|a| matches!(a, Annotation::Counter { .. } | Annotation::Text { .. }));
+    let font = needs_font
+        .then(|| FontRef::try_from_slice(opts.font_data).ok())
+        .flatten();
+    if needs_font && font.is_none() {
         log::warn!("render: font failed to parse; text/counter labels will be skipped");
     }
 
-    // 4) Draw everything else in insertion order.
+    // Draw everything else in insertion order.
     for a in doc.annotations() {
         match a {
             Annotation::Blur { .. } => {} // already applied to base
@@ -293,7 +324,7 @@ pub fn render_document(doc: &Document, opts: &RenderOptions) -> RgbaImage {
         }
     }
 
-    // 5) Unpremultiply, cropping in the same pass so we don't hold a full
+    // Unpremultiply, cropping in the same pass so we don't hold a full
     //    straight-alpha canvas plus a cropped copy.
     download_straight_cropped(pixmap, doc.crop(), off_x, off_y)
 }
@@ -391,17 +422,17 @@ fn crop_window(
     let y0 = ((rect.min.y + off_y).round() as i64).clamp(0, ih);
     let x1 = ((rect.max.x + off_x).round() as i64).clamp(0, iw);
     let y1 = ((rect.max.y + off_y).round() as i64).clamp(0, ih);
-    let cw = (x1 - x0) as u32;
-    let ch = (y1 - y0) as u32;
-    if cw == 0 || ch == 0 {
+    if x1 <= x0 || y1 <= y0 {
         return None;
     }
-    Some((x0 as u32, y0 as u32, cw, ch))
+    Some((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
 }
 
 fn download_straight_owned(mut pixmap: Pixmap) -> RgbaImage {
     let (w, h) = (pixmap.width(), pixmap.height());
-    unpremultiply_in_place(pixmap.data_mut());
+    if !is_opaque(pixmap.data()) {
+        unpremultiply_in_place(pixmap.data_mut());
+    }
     let data = pixmap.take();
     RgbaImage::from_raw(w, h, data).expect("pixmap byte length matches RGBA")
 }
@@ -1213,6 +1244,19 @@ mod tests {
             blurred_var < base_var,
             "blur should reduce variance: base={base_var}, blurred={blurred_var}"
         );
+    }
+
+    #[test]
+    fn plain_export_borrows_pixels_and_crop_matches_layer_renderer() {
+        let opts = RenderOptions { font_data: &[] };
+        let mut doc = Document::new(base(40, 30, [100, 200, 30, 255]));
+        assert!(matches!(render_for_export(&doc, &opts), Cow::Borrowed(_)));
+        for a in [0, 1, 80, 128, 254, 255] {
+            doc = Document::new(base(40, 30, [100, 200, 30, a]));
+            assert_eq!(render_document(&doc, &opts), render_layers(&doc, &opts));
+            doc.set_crop(Some(ARect::from_points(pt(-10.0, 3.2), pt(28.6, 25.0))));
+            assert_eq!(render_document(&doc, &opts), render_layers(&doc, &opts));
+        }
     }
 
     #[test]

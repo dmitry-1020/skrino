@@ -197,7 +197,7 @@ fn select_input(state: &mut EditorState, response: &egui::Response, t: &crate::t
             let img = t.screen_to_image(pos);
             match tools::hit_test(state.doc.annotations(), img) {
                 Some(idx) => {
-                    state.doc.push_undo();
+                    state.doc.begin_edit(idx);
                     state.selected = Some(idx);
                     state.moving = Some(MoveState { index: idx, last: img });
                     state.panning = false;
@@ -306,17 +306,7 @@ fn draw_preview(
         }
     if state.poly_active && state.poly.len() >= 2 {
         let style = state.current_style();
-        let ann = match state.tool {
-            Tool::Marker => Annotation::Marker {
-                points: state.poly.clone(),
-                style,
-            },
-            _ => Annotation::Pen {
-                points: state.poly.clone(),
-                style,
-            },
-        };
-        tools::draw_annotation(painter, t, &ann, palette);
+        tools::draw_stroke(painter, t, &state.poly, &style, state.tool == Tool::Marker);
     }
 }
 
@@ -520,15 +510,14 @@ fn refresh_blur_cache(state: &mut EditorState, ctx: &egui::Context) {
             continue;
         }
         let (w, h) = (x2 - x, y2 - y);
-        let region = image::imageops::crop_imm(base, x, y, w, h).to_image();
+        let region = image::imageops::crop_imm(base, x, y, w, h);
         let block = sigma.max(4.0);
         let dw = ((w as f32 / block).round() as u32).max(1);
         let dh = ((h as f32 / block).round() as u32).max(1);
-        let small = image::imageops::resize(&region, dw, dh, image::imageops::FilterType::Triangle);
-        let color = egui::ColorImage::from_rgba_unmultiplied(
-            [dw as usize, dh as usize],
-            small.as_raw(),
-        );
+        let small =
+            image::imageops::resize(&*region, dw, dh, image::imageops::FilterType::Triangle);
+        let color =
+            egui::ColorImage::from_rgba_unmultiplied([dw as usize, dh as usize], small.as_raw());
         let tex = ctx.load_texture(
             format!("skrino_blur_{x}_{y}_{w}_{h}"),
             color,

@@ -30,10 +30,7 @@
 
 use std::time::Instant;
 
-use egui::{
-    Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle,
-    TextureOptions, Vec2,
-};
+use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use image::RgbaImage;
 use skrino_record::RegionPx;
 
@@ -90,7 +87,7 @@ pub struct OverlayState {
     pos_pt: Pos2,
     /// Desired root-window inner size (logical points).
     size_pt: Vec2,
-    texture: Option<TextureHandle>,
+    texture: Option<crate::preview::Preview>,
     /// Selection anchor / current, in overlay-local logical points.
     drag_start: Option<Pos2>,
     drag_cur: Option<Pos2>,
@@ -157,24 +154,50 @@ impl OverlayState {
         self.size_pt
     }
 
-    /// Draw the overlay into the root viewport and return the outcome. Requests a
-    /// repaint every frame so input keeps flowing without any external heartbeat.
-    pub fn run(&mut self, ctx: &egui::Context, palette: &Palette) -> OverlayOutcome {
-        ctx.request_repaint();
-        self.ui(ctx, palette)
+    /// Input already wakes egui. Idle repaints are only for cancellation
+    /// deadlines and the recording stop event.
+    pub fn run(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &mut eframe::Frame,
+        palette: &Palette,
+    ) -> OverlayOutcome {
+        let remaining = std::time::Duration::from_secs_f32(if self.smoke {
+            SMOKE_SECS
+        } else {
+            MAX_OVERLAY_SECS
+        })
+        .saturating_sub(self.started.elapsed());
+        let delay = if self.purpose == OverlayPurpose::Record {
+            remaining.min(std::time::Duration::from_millis(200))
+        } else {
+            remaining
+        };
+        ctx.request_repaint_after(delay);
+        self.ui(ctx, frame, palette)
     }
 
-    fn ensure_texture(&mut self, ctx: &egui::Context) -> egui::TextureId {
+    fn ensure_texture(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &mut eframe::Frame,
+    ) -> egui::TextureId {
         if self.texture.is_none() {
-            let size = [self.image.width() as usize, self.image.height() as usize];
-            let color = egui::ColorImage::from_rgba_unmultiplied(size, self.image.as_raw());
-            self.texture =
-                Some(ctx.load_texture("skrino_overlay_tex", color, TextureOptions::LINEAR));
+            self.texture = Some(crate::preview::Preview::new(ctx, frame, &self.image));
+            if self.purpose == OverlayPurpose::Record {
+                // A video selection only needs the transform and the GPU preview.
+                self.image = RgbaImage::default();
+            }
         }
         self.texture.as_ref().unwrap().id()
     }
 
-    fn ui(&mut self, ctx: &egui::Context, palette: &Palette) -> OverlayOutcome {
+    fn ui(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &mut eframe::Frame,
+        palette: &Palette,
+    ) -> OverlayOutcome {
         // Time-based failsafes first: these fire even if input is somehow lost.
         let elapsed = self.started.elapsed().as_secs_f32();
         if self.smoke && elapsed >= SMOKE_SECS {
@@ -185,7 +208,7 @@ impl OverlayState {
             return OverlayOutcome::Cancelled;
         }
 
-        let tex_id = self.ensure_texture(ctx);
+        let tex_id = self.ensure_texture(ctx, frame);
         let mut result = OverlayOutcome::Pending;
 
         egui::CentralPanel::default()
@@ -205,24 +228,23 @@ impl OverlayState {
                     )
                 });
 
-                if resp.drag_started() {
-                    self.drag_start = resp.interact_pointer_pos();
-                    self.drag_cur = self.drag_start;
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    self.drag_start = ctx.input(|i| i.pointer.press_origin());
+                    self.drag_cur = resp.interact_pointer_pos();
                     self.dragging = true;
                     self.committed = None;
-                } else if resp.dragged() {
-                    if let Some(p) = resp.interact_pointer_pos() {
-                        self.drag_cur = Some(p);
-                    }
-                } else if resp.drag_stopped() {
+                }
+                if self.dragging
+                    && let Some(p) = resp.interact_pointer_pos()
+                {
+                    self.drag_cur = Some(p);
+                }
+                if resp.drag_stopped_by(egui::PointerButton::Primary) {
                     self.dragging = false;
                     if let (Some(a), Some(b)) = (self.drag_start, self.drag_cur) {
                         let r = Rect::from_two_pos(a, b);
                         if r.width() >= 3.0 && r.height() >= 3.0 {
-                            // Releasing the drag IS the confirmation: go straight
-                            // to the editor / recording, no separate "ОК" click.
                             self.committed = Some(r);
-                            result = self.confirm();
                         }
                     }
                 }
@@ -288,10 +310,11 @@ impl OverlayState {
                 // --- keyboard / gesture confirm & cancel ---
                 if esc || secondary {
                     result = OverlayOutcome::Cancelled;
-                } else if (enter || dbl) && self.current_selection().is_some() {
-                    if self.committed.is_none() {
-                        self.committed = self.current_selection();
-                    }
+                } else if self.committed.is_some()
+                    || ((enter || dbl) && self.current_selection().is_some())
+                {
+                    // Confirm once even when Enter and release share a frame.
+                    // confirm() moves the frozen image out of this overlay.
                     result = self.confirm();
                 }
             });
@@ -377,4 +400,66 @@ fn draw_hint(painter: &egui::Painter, center: Pos2, text: &str, _palette: &Palet
     let rect = Rect::from_center_size(center + Vec2::new(0.0, size.y * 0.5), size);
     painter.rect_filled(rect, CornerRadius::same(8), Color32::from_black_alpha(170));
     painter.galley(rect.min + pad, galley, Color32::WHITE);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, RawInput, pos2};
+
+    #[test]
+    fn short_drag_uses_press_and_release_positions_and_confirms_once() {
+        let ctx = egui::Context::default();
+        let size = Vec2::new(200.0, 100.0);
+        let mut overlay = OverlayState::new(
+            RgbaImage::new(200, 100),
+            1.0,
+            Pos2::ZERO,
+            size,
+            0,
+            0,
+            OverlayPurpose::Screenshot,
+            false,
+        );
+        let palette = Palette::for_theme(crate::theme::Theme::Dark);
+        let mut frame = |events| {
+            let mut result = OverlayOutcome::Pending;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                result = overlay.run(ctx, &mut eframe::Frame::_new_kittest(), &palette)
+            });
+            result
+        };
+        let click = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![]);
+        frame(vec![
+            Event::PointerMoved(pos2(10.0, 10.0)),
+            click(pos2(10.0, 10.0), true),
+        ]);
+        frame(vec![Event::PointerMoved(pos2(40.0, 30.0))]);
+        let result = frame(vec![
+            Event::PointerMoved(pos2(60.0, 45.0)),
+            click(pos2(60.0, 45.0), false),
+            Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let OverlayOutcome::Screenshot(image) = result else {
+            panic!("no screenshot")
+        };
+        assert_eq!(image.dimensions(), (50, 35));
+    }
 }
